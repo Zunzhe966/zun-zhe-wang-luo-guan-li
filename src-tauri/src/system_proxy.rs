@@ -587,8 +587,12 @@ pub fn disable_everything() -> Vec<String> {
     errs
 }
 
-/// 是否还有任何形式的代理/PAC 生效（收尾判定用）
-pub fn any_proxy_active() -> bool {
+/// **流量入口是否生效**：PAC 或全局 HTTP/SOCKS 代理任一开着即为 true。
+///
+/// 为什么不直接改 `status().enabled`：后者是「全局代理三件套」的口径，
+/// `verify_system_proxy` 用它做对账基准（P1-7：全局开 + 端口匹配）。把 PAC
+/// 混进去会让全局代理对账在 PAC 模式下误判。入口状态是更高的抽象，单独提供。
+pub fn entry_active() -> bool {
     pac_enabled_globally() || status().enabled
 }
 

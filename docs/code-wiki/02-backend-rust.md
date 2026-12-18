@@ -19,7 +19,7 @@
     │        │                 └────────────────────┘
     │        └──►（AppConfig 被 mihomo / lib 消费）
     │
-    └──► 生成 mihomo.yaml、调 mihomo-ctl.sh / osascript
+    └──► 生成 mihomo.yaml、直接 spawn 内核（普通用户态）
 
   updater.rs ──► config::save + AppState + tauri_plugin_updater
   bin/dump_conf.rs ──► config::AppConfig + lib::settings_to_app_rules + mihomo::MihomoManager
@@ -91,11 +91,12 @@ Tauri command 注册表、应用状态管理、代理启停编排、SSH 命令�
 
 | 函数 | 签名 | 关键点 |
 |---|---|---|
-| `start_proxy` | `async fn(State<...>) -> Result<MihomoStatus, String>` | 已在跑则直接返回；否则 `spawn_blocking`：`cleanup_foreign_proxies()` → 空节点提前拦截 → 复用 apps_cache 生成规则 → `mihomo.start()` → 按 config 设系统代理。成功后置 `should_run = true` |
-| `stop_proxy` | `async fn(State<...>) -> Result<(), String>` | 先置 `should_run = false`，阻塞线程池里 `mihomo.stop()` + 关系统代理，最后清 PID |
-| `set_system_proxy` | `async fn(State<...>, enabled: bool) -> Result<SystemProxyStatus, String>` | 调 `networksetup` 并**同步更新 + 持久化 `config.system_proxy`**（旧实现不改 config，导致重启后状态脱节） |
+| `start_proxy` | `async fn(State<...>) -> Result<MihomoStatus, String>` | 已在跑则按 entryMode 补入口；否则 `spawn_blocking`：空节点提前拦截 → 非 off 模式做 DNS 闸门 + `takeover_cleanup()`（记账+清理）→ `mihomo.start()` → 按 entryMode `apply_entry()` 下发并核对 → 失败自动回滚。off 模式跳过 DNS/清理/入口，只启动内核 |
+| `stop_proxy` | `async fn(State<...>) -> Result<(), String>` | 先置 `should_run = false`，阻塞线程池里 `mihomo.stop()` + `disable_all_proxy()`（关 PAC+全局代理+清脏地址）+ 结账，最后清 PID |
+| `set_system_proxy` | `async fn(State<...>, enabled: bool) -> Result<SystemProxyStatus, String>` | 按 `entryMode` 下发/关闭入口（v0.4.3），并**同步更新 + 持久化 `config.system_proxy`** |
+| `check_dns` / `repair_dns` | `async fn() -> Result<DnsHealth, String> / Result<String, String>` | 真发 DNS 探测；修复=把手工 DNS 改回 DHCP 并回报原值（v0.4.2） |
 | `self_test` | `fn(State<...>) -> Result<String, String>` | 报告内核与 geo 目录路径/是否存在 |
-| `start_proxy_standalone` / `stop_proxy_standalone` | `pub fn` | 供 `magic_probe` 用；stop 时先试 `ctl("stop")`，否则按 `runtime/mihomo.yaml` 路径 `ps` 匹配后 `osascript` 提权 kill |
+| `start_proxy_standalone` / `stop_proxy_standalone` | `pub fn` | 供 `magic_probe` 用；用户态直接 `mihomo.start()/stop()`，入口按 entryMode 下发 |
 
 #### SSH 命令
 
@@ -176,11 +177,10 @@ pub struct MihomoManager {
 | `new` | `fn() -> Self` | 初始化，`port = 7891` |
 | `status` | `fn(&self) -> MihomoStatus` | 三重判定：内存 PID 存活 → `pgrep` 重新发现 → 控制 API 可连（500ms 超时） |
 | `start` | `fn(&self, cfg, rules, app_rules) -> Result<MihomoStatus, String>` | 完整启动流程（见下） |
-| `reload_rules` | `fn(&self, cfg, app_rules) -> Result<(), String>` | 写完整 YAML → `ctl("reload")` 优先 → 否则 `pgrep` 找 PID → `osascript` 提权 `kill -HUP` |
+| `reload_rules` | `fn(&self, cfg, app_rules) -> Result<(), String>` | 写完整 YAML → `pgrep` 找 PID → 直接 `kill -HUP`（用户态，无需提权） |
 | `build_rules_for` / `build_rules` | `fn(&self, cfg, [rules], app_rules) -> Vec<String>` | 三层漏斗规则生成 |
 | `find_running_pid` | `fn(&self) -> Option<u32>` | `pgrep -f "magic-agent/runtime/bin/mihomo"`（**不用 `ps`，macOS 的 ps 会截断长命令行**） |
-| `stop` | `fn(&self)` | `ctl("stop")` 优先 → 内存 PID 或重新发现 → `kill` → 等 10s → 仍存活则 `osascript` 提权 kill |
-| `ctl` | `fn(action: &str) -> Option<String>` | `sudo -n /usr/local/lib/magic-agent/mihomo-ctl.sh <action>`，脚本不存在返回 `None` |
+| `stop` | `fn(&self)` | 内存 PID 或 `pgrep` 重新发现 → `kill` → 等 10s → 仍存活则 `kill -9`（用户态） |
 | `copy_geo_files` | `fn(&self) -> Result<(), String>` | 复制 4 个 geo 文件到 runtime |
 | `wait_api` | `fn(&self) -> bool` | 等 **API_PORT 19091** 就绪，最多 15s（不能等 `self.port`——混合端口可能先于控制 API 开放） |
 | `bin_path` / `bin_path_for_test` / `resource_root` / `geo_dir_for_test` | `fn(&self) -> PathBuf` | 路径解析：优先 runtime 常驻副本 → `resources/bin/mihomo` → `/usr/local/bin/mihomo` |
@@ -196,17 +196,10 @@ pub struct MihomoManager {
 3. ensure_runtime_bin()            ← 复制内核常驻（App 升级不影响运行中内核）
 4. copy_geo_files()
 5. build_conf() → write_conf()     ← 生成并写 0600
-6. 首选 ctl("start")               ← 已装 sudoers 白名单则零弹窗
-     ├─ 返回 PID 且 wait_api() → Ok
-     ├─ 返回 "already-running" 且 wait_api() → Ok（接管现有实例）
-     └─ 失败 → 继续走 7
-7. osascript 提权启动（回退路径）
-     · umask 077 + 对存量日志/轮转 .old chmod 600（root 默认 umask 020 会让全机连接记录世界可读，2026-09-23 修复）
-     · 日志轮转：>10MB 改名 .log.old
-     · shell_cmd = "umask 077; <轮转+chmod>; '<bin>' -f '<conf>' -d '<dir>' > '<log>' 2> '<err>' & echo $!"
-     · 用 & 后台化取 $!，**不能用 nohup**（osascript 的 shell 没有 TTY，nohup 会报错）
-     · 解析 PID；失败时区分"用户取消授权"
-8. 等混合端口 self.port 就绪，最多 30s（150 × 200ms）
+6. spawn 用户态 mihomo（无提权、无 sudoers/osascript）
+     · 日志轮转：>10MB 改名 .log.old；stdout/stderr 追加到 mihomo.log / mihomo.err.log
+     · 记录 PID 到内存状态
+7. 等混合端口 self.port 就绪，最多 30s（150 × 200ms）
      失败 → kill 进程 + 清 PID + 附加 stderr 末 600 字符后 Err
 ```
 

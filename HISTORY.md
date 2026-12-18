@@ -25,6 +25,7 @@
 | v0.2.5~0.2.10 | 2026-09-20~22 | — | 多提交 | 开源合规（MIT+第三方许可随包）、图标更新、双通道更新器、MCP 参数健壮化 |
 | v0.2.11 | 2026-09-23 | —（未打 tag） | 工作区 | **信任版（P0）**：P0-1 系统代理逐服务对账（消灭 any_success 假账 + parse_port 潜伏 bug）、P0-4 崩溃自愈（启动自检死端口残留自动恢复直连 + UI 提示）；前序工作区含 listener 钉回环、root 日志收权、文档全面重写（见下） |
 | v0.4.2 | 2026-11-07 | `v0.4.2` | 工作区 | **不再劫持整个网络**：系统代理→PAC 白名单 + `; DIRECT` fail-open；DNS 健康闸门（钉死 DNS 拒绝接管 + 一键修回 DHCP）；登录自愈 LaunchAgent（断电重启自动恢复）；清 `Server: off` 类脏残留 |
+| v0.4.3 | 2026-12-18 | `v0.4.3` | 工作区 | **默认零系统改动**：entryMode（off 默认 / pac / system）；PAC 白名单与域名规则同源、无默认名单；`entry_active` 状态口径修复；MCP 侧补齐入口模式与 PAC；入口模式切换即时生效；文档/CONTRACT 同步 |
 
 > 版本号以 `tauri.conf.json` 为准。v0.2.1 只改过内部版本号、未单独发版。
 
@@ -72,6 +73,32 @@
 2. 分流必须是**白名单式**且**默认直连**；未命中名单的流量物理上不经过内核。
 3. 关闭任何代理通道时，**地址与开关一起清**；只关开关会留下"看不见的坏值"。
 4. 接管前必须验证 DNS 真的能解析——"能连接"不等于"能上网"。
+
+---
+
+### 2026-12-18 · v0.4.3 默认零系统改动 + 双引擎入口对齐
+
+**背景**：v0.4.2 把入口从"全局系统代理"改成了"PAC 白名单"，但只改了 Rust 侧，且白名单带了一份
+后端内置默认名单；用户真机复盘后明确要求：**分流用不到的别去动系统网络，默认不要改任何系统设置**。
+审计同时发现：Rust 改了 PAC，但 MCP 仍写全局系统代理（违反双引擎一致性红线）、`status()` 只看
+HTTP/SOCKS 导致 PAC 模式下界面误报"未接管"、PAC 默认白名单里的域名在 mihomo 规则里没有
+PROXY 规则（假代理）、按软件分流在 PAC 模式下失效。
+
+**改动**
+
+| 项 | 内容 |
+|---|---|
+| `entryMode` 配置（默认 `off`） | `off` 只启动内核与本地端口、不写任何系统设置/不杀第三方/不记账；`pac` 白名单；`system` 全局代理。三模式互斥（切 system 先清 PAC，切 pac 先清全局代理） |
+| Rust `apply_entry()` | 统一入口下发（start 已运行/start/主路径/reapply/set_system_proxy/watchdog/standalone 全走它）；off 模式跳过 DNS 闸门与 `takeover_cleanup`；启动 800ms 自动清理仅在非 off 模式执行 |
+| 状态口径修复 | 新增 `system_proxy::entry_active()`（PAC 或全局代理开）；`AppStatus.systemProxy` 与 MCP `status.systemProxy` 改用入口口径；`AppStatus` 增加 `entryMode`。`status()` 保持全局代理口径给 `verify_system_proxy` 用 |
+| PAC 白名单诚实化 | 删除 `DEFAULT_PROXY_DOMAINS` 兜底——白名单只来自「域名分流」target≠direct 的规则（与 mihomo 规则同源）；白名单为空时 `apply_pac` 明确报错，不假装代理；前端显示真实条数 |
+| MCP 双引擎对齐 | 新增 `normalize_entry_mode/entry_mode_of/entry_active/apply_entry_mode/disable_entry/clear_pac_only` 与 PAC 生成+本地 HTTP 服务（127.0.0.1:18090）；start/stop/set_system_proxy/restore/reapply/status 全部按 entryMode 语义；`stop_proxy` 与 `restore_network` 同时关闭 PAC |
+| 前端 | 设置页新增「流量入口」三选一；总览入口卡按模式显示（off=仅端口模式/不再显示"接管"开关）；白名单计数取消硬编码 12；App 自动启动在 off 模式下不做 DNS 拦截、不自动补开入口 |
+| 入口切换即时生效 | `save_config` 检测 entryMode 变更且内核在跑时立即下发/关闭入口（失败返回"配置已保存，但…"） |
+| 测试 | Rust 97（+entry_mode 默认/归一化回归）；Python 42（+7：off 不碰系统、PAC 白名单来源、fail-open、空名单拒绝、entry_active 含 PAC、PAC 模式 start 联动） |
+| 文档 | README / CONTRACT / code-wiki / 设计.md 同步入口模式；CONTRACT 以「入口模式红线」取代旧「系统代理是唯一入口」红线 |
+
+**未做**：GUI 的 PAC/系统模式切换后需要等状态轮询刷新（5s）；PAC 白名单仅域名级，「按软件分流」仅在 system 模式生效（已在 README 已知边界说明）。
 
 ---
 

@@ -13,7 +13,7 @@
 ui/
 ├── index.html              # 挂载点 <div id="app">，标题"尊者网络管理"
 ├── vite.config.js          # 端口 5173 strictPort，target safari13（macOS WebView）
-├── package.json            # 0.2.10，devDep: vite 5 + @vitejs/plugin-vue
+├── package.json            # 0.4.3，devDep: vite 5 + @vitejs/plugin-vue
 └── src/
     ├── main.js             # createApp(App).mount('#app')，仅 4 行
     ├── App.vue             # 唯一有"状态"的组件：壳层 + 路由 + 全局数据
@@ -89,7 +89,7 @@ main.js
 - **props**：`apps`、`nodes`；**emit**：`change`（带整个 apps 数组）、`refresh`。
 - 搜索框 + 分段过滤器（全部 / 联网中 / 走代理 / 直连），过滤在前端 `computed` 完成；排序把 `running` 的排前面。
 - 每行：应用名 + 类别 tag + 模式下拉（代理/直连）+ 节点下拉（仅"代理"时出现）+ 连接状态徽标 + 路径。
-- **防连点**：`save()` 用 `saving` 锁 1.2 s。因为 `applyApps` 会触发 `save_config`→`reload_rules`（走 osascript 提权），连点会重复 IPC + 重复热更新。
+- **防连点**：`save()` 用 `saving` 锁 1.2 s。因为 `applyApps` 会触发 `save_config`→`reload_rules`（写 YAML + SIGHUP 重载），连点会重复 IPC + 重复热更新。
 - 状态文案由 `statusText()` / `connText()` / `connClass()` 三个纯函数派生，逻辑：未运行→"未运行"；未 confirmed→"默认直连"；proxy 有 node→"代理：节点名"。
 
 ### 3.3 DomainRulesView.vue（域名分流，94 行）

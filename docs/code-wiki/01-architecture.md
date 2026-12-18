@@ -5,8 +5,8 @@
 | 层 | 选型 | 版本（Cargo.toml / package.json） | 存在的理由 |
 |---|---|---|---|
 | 桌面壳 | **Tauri 2** | `tauri = "2"` | 体积 2~10MB、空闲内存 30~50MB，适合 24h 常驻（Electron 是硬伤） |
-| 后端语言 | **Rust**（edition 2021） | `magic-agent` v0.2.10 | 单一语言管进程/网络/文件，无 GC 停顿 |
-| 前端 | **Vue 3 + Vite 5** | `vue ^3.4.21`, `vite ^5.2.11` | 页面少（7 个视图），单文件组件足够，无需路由/Pinia |
+| 后端语言 | **Rust**（edition 2021） | `magic-agent` v0.4.3 | 单一语言管进程/网络/文件，无 GC 停顿 |
+| 前端 | **Vue 3 + Vite 5** | `vue ^3.4.21`, `vite ^5.2.11` | 页面少（8 个视图），单文件组件足够，无需路由/Pinia |
 | 终端组件 | **@xterm/xterm** | `^5.5.0` + `@xterm/addon-fit ^0.10.0` | 只负责渲染文字，SSH 会话逻辑自研 |
 | 代理内核 | **mihomo**（外部独立二进制） | 随包分发于 `src-tauri/resources/bin/mihomo` | 只做"转发到 VLESS 节点"，用成熟实现 |
 | 代理协议 | **VLESS + Reality + XTLS Vision** | — | 现行隐蔽性最高组合，抗主动探测 |
@@ -32,22 +32,22 @@
                      │  ┌───────────────▼─────────────────────────┐  │
                      │  │  Rust 主线程：AppState + 命令注册表      │  │
                      │  │  · 看门狗线程（30s 轮询，自动拉起内核）  │  │
-                     │  │  · 启动清理线程（800ms 后清第三方代理）  │  │
+                     │  │  · 漂移巡检线程（300s，只读）            │  │
+                     │  │  · 启动自检 + 登录自愈 LaunchAgent       │  │
                      │  │  · spawn_blocking 线程池（慢 IO）        │  │
-                     │  └───────┬──────────────────┬──────────────┘  │
-                     └──────────┼──────────────────┼─────────────────┘
-                                │ osascript 提权    │ sudo -n（免密）
-                                ▼                  ▼
-                    ┌───────────────────┐  ┌──────────────────────────┐
-                    │  mihomo 内核(root) │  │ mihomo-ctl.sh（特权控制器）│
-                    │  · mixed-port 7891 │  │ /usr/local/lib/magic-agent│
-                    │  · 7893 → PROXY    │  │ start/stop/reload/status │
-                    │  · 7892 → DIRECT   │  └──────────┬───────────────┘
-                    │  · API 127.0.0.1:19091│            │
-                    │  · TUN auto-route:false│           │
-                    └───────────────────┘  ◄─────────────┘
+                     │  └───────┬──────────────────────────────────┘  │
+                     └──────────┼─────────────────────────────────────┘
+                                │ spawn / kill（普通用户态，无需提权）
+                                ▼
+                     ┌────────────────────────────────────────────┐
+                     │  mihomo 内核（普通用户进程）                 │
+                     │  · mixed-port 7891（按规则分流）            │
+                     │  · 7893 → PROXY / 7892 → DIRECT             │
+                     │  · API 127.0.0.1:19091（secret）            │
+                     │  · DNS 127.0.0.1:1054；tun.enable:false     │
+                     └────────────────────────────────────────────┘
                                 ▲
-                                │ 同一份 config.json + mihomo.yaml
+                                │ 同一份 config.json / mihomo.yaml / ledger.json
                      ┌──────────┴──────────┐
                      │  MCP Server（Python）│  ← AI 客户端（stdio / HTTP 19092）
                      └─────────────────────┘
@@ -55,11 +55,12 @@
 
 **关键点**：
 
-- **mihomo 以 root 运行**（TUN 的硬约束），因此无法作为普通子进程管理 —— 代码只记录 PID，靠 `pgrep -f "magic-agent/runtime/bin/mihomo"` 重新发现。
-- **内核对 App 无依赖**：内核二进制在启动时被复制到 `~/Library/Application Support/magic-agent/runtime/bin/mihomo` 常驻，App 升级替换 `.app` 不会触碰正在运行的内核。
-- **MCP Server 与 App 平级**：两者共享同一份 `config.json` 与 `runtime/mihomo.yaml`，可独立启停内核。
-
----
+- **mihomo 以普通用户态运行**（v0.4.1 起；旧 root/sudoers/osascript 架构已移除并列入禁区），App/MCP 直接 spawn/stop，`pgrep -f "magic-agent/runtime/bin/mihomo"` 可在 PID 丢失时重新发现。
+- **内核对 App 无依赖**：内核二进制启动时被复制到 `~/Library/Application Support/magic-agent/runtime/bin/mihomo` 常驻，App 升级替换 `.app` 不会触碰正在运行的内核。
+- **MCP Server 与 App 平级**：两者共享同一份 `config.json` 与 `runtime/mihomo.yaml`，可独立启停内核；同功能必须同语义（CONTRACT 红线）。
+- **流量入口模式（v0.4.3）**：`config.entryMode` = `off`（默认，只提供本地端口，不改系统设置）/ `pac`（白名单 PAC，fail-open）/ `system`（全局 HTTP/SOCKS 代理）。三模式互斥，切换由 `lib.rs::apply_entry` 统一处理；`off` 模式不记账、不杀第三方、不写系统设置。
+- **DNS 健康闸门**：`dns_guard.rs` 真发 DNS 查询包验证解析能力；pac/system 模式在 `start_proxy` 前检查，失败拒绝下发入口并提供「修复 DNS」。`off` 模式不拦。
+- **登录自愈**：`~/Library/LaunchAgents/com.magic.agent.selfheal.plist` 登录时以 `--selfheal` 无界面运行——内核不在但代理/PAC 残留则全部清除（`selfheal()`），防断电重启后断网。
 
 ## 3. 三个入口
 
@@ -86,6 +87,8 @@
 | **19092** | MCP Server HTTP 桥接 | 本地 HTTP（Origin 白名单 + Bearer 令牌） | `mcp/server.py` 默认值 |
 | **7878** | 本地更新源 | `latest.json` 静态服务（仅 `local` 通道） | `updater::ENDPOINT_LOCAL` |
 | **1054** | mihomo DNS listener | `127.0.0.1:1054` | `build_conf()` |
+| **18080+** | PAC 服务（Rust App） | `127.0.0.1` 回环，端口占用顺延，仅当 pac 模式启用 | `pac.rs::PacServer` |
+| **18090+** | PAC 服务（Python MCP） | 同上（MCP 独立进程） | `mcp/server.py::ensure_pac_server` |
 | **5173** | Vite dev server | 开发期前端热更新 | `ui/vite.config.js` |
 
 > **7892 / 7893 是本项目最核心的产品设计**：mihomo 不替用户判断国内外，而是给两条物理上分开的路，
@@ -103,8 +106,11 @@
 
 ```
 ~/Library/Application Support/magic-agent/
-├── config.json            # 主配置（0600）：nodes / apps / domainRules / servers / apiSecret / updateChannel
+├── config.json            # 主配置（0600）：nodes / apps / domainRules / servers / entryMode / apiSecret / updateChannel
 ├── config.json.corrupt    # 解析失败时的备份（只在不存在时写入，二次事故不覆盖好备份）
+├── config.json.bak.<ts>   # 写少/清空护栏快照（v0.4.3，最多 5 份）
+├── config.json.audit.log  # 拒绝清空写入的审计行
+├── ledger.json            # 接管账本（0600，system_proxy/process 原值）
 └── runtime/
     ├── mihomo.yaml        # 生成的完整内核配置（0600，含 UUID / reality 公钥 / secret）
     ├── mihomo             # 内核常驻副本（0755，App 升级不影响运行中的内核）
@@ -201,8 +207,9 @@ mihomo 规则**首条命中生效**，顺序即优先级。`mihomo.rs::build_rul
 | SSRF | 订阅 URL 只允许 http/https，拒绝回环/内网/链路本地/组播/CGNAT | `config.rs::validate_public_host`、`is_private_or_reserved` |
 | HTTP 注入 | `proxy_api` 拒绝不含 `/` 开头、含 `://` 路径段、含 `\r\n` 的 path | `lib.rs::proxy_api_blocking` |
 | 配置注入 | `yaml_quote` / `sanitize_rule_field` / `sanitize_node_name` | `mihomo.rs` |
-| 文件权限 | `mihomo.yaml` 0600、`config.json` 0600、临时私钥 0600、**运行日志 0600（root 启动路径 umask 077 + chmod，2026-09-23）** | `mihomo.rs::write_conf`、`config.rs::save`、`ssh.rs::write_temp_key`、`mihomo.rs::start`、`scripts/mihomo-ctl.sh` |
-| 监听范围 | mixed-port 与两条 listener 全部钉死 `127.0.0.1`（listener 用 `listen:` 字段；`allow-lan`/`bind-address` 均管不到） | `mihomo.rs::build_conf`、`mcp/server.py::generate_config` |
+| 文件权限 | `mihomo.yaml` 0600、`config.json` 0600、临时私钥 0600（mihomo 已用户态化，日志权限随用户 umask） | `mihomo.rs::write_conf`、`config.rs::save`、`ssh.rs::write_temp_key` |
+| 监听范围 | mixed-port 与两条 listener 全部钉死 `127.0.0.1`（listener 用 `listen:` 字段；`allow-lan`/`bind-address` 均管不到）；PAC 服务同样只绑回环 | `mihomo.rs::build_conf`、`mcp/server.py::generate_config`、`pac.rs` |
+| 入口 | `entryMode` 默认 `off`：不改系统网络设置；PAC 白名单只来自域名规则，空名单拒绝下发；DNS 异常拒绝下发入口 | `config.rs`、`lib.rs::apply_entry`、`pac.rs` |
 | 凭据 | SSH 密码/私钥只进 Keychain；`security add-generic-password -w`（值走 stdin 不进 argv） | `keychain.rs`、`ssh.rs` |
 | 子进程匹配 | 只匹配**可执行文件路径**，绝不匹配整个命令行（否则 `grep clash` 会被误杀） | `lib.rs::find_foreign_proxies` |
 | 误杀防护 | 绝不匹配宽泛的 `proxy` / `mihomo`；跳过自身进程与 runtime 目录内核 | 同上 |
@@ -216,9 +223,11 @@ mihomo 规则**首条命中生效**，顺序即优先级。`mihomo.rs::build_rul
 ```
 RunEvent::Exit（关窗 / Cmd+Q / app.exit() / 系统注销，所有路径必经）
   ├─ should_run.store(false)   ← 先通知看门狗别自动拉起
-  ├─ mihomo.stop()             ← 停内核（含提权 kill 兜底）
+  ├─ mihomo.stop()             ← 停内核（用户态直接 kill）
   ├─ ssh.disconnect()          ← 断 SSH，否则 ssh/expect 子进程变孤儿
-  └─ set_system_proxy(false)   ← 关系统代理，避免死代理端口导致全机断网
+  └─ disable_all_proxy()       ← 关 PAC + 全局代理 + 清脏地址
+SIGTERM/SIGHUP：信号置位 → 监听线程执行同样收尾（v0.4.1）
+断电/kill -9：无收尾 → 登录自愈 LaunchAgent（--selfheal）下次登录清除
 ```
 
 > 这是 2026-09-03 事故的根因修复：此前 App 退出无清理钩子，root mihomo 变孤儿进程
@@ -229,10 +238,11 @@ RunEvent::Exit（关窗 / Cmd+Q / app.exit() / 系统注销，所有路径必经
 
 ```
 should_run == false → 跳过（用户本来就希望它停）
+userStopped == true → 同步内存态后跳过（MCP/AI 明确停用）
 mihomo.status().running → 跳过（健康）
-否则 → ctl("start") 零弹窗重启
-        ├─ 成功且 wait_api() → 更新 PID，continue
-        └─ 失败 → 关闭系统代理（避免"内核死了但系统代理还指着死端口"→ 全机断网）
+否则 → 用户态直接 mihomo.start() 重启
+        ├─ 成功 → 更新 PID，按 entryMode 重新下发入口（记账 → apply_entry）
+        └─ 失败 → disable_all_proxy()（避免"内核死了但入口还指着死端口"→ 全机断网）
 ```
 
 ### 8.3 内核状态判定（`MihomoManager::status`）
@@ -248,13 +258,14 @@ mihomo.status().running → 跳过（健康）
 > `connect_timeout` 必须带超时：此处持有 `pid` 锁，无超时的 connect 在异常网络栈下
 > 长时间阻塞会把所有并发 `status` 调用串行卡死。
 
-### 8.4 启动即清理第三方代理
+### 8.4 启动即清理第三方代理（仅 pac/system 接管模式）
 
 ```
-App 启动 800ms 后（后台线程）+ 每次 start_proxy 前
+v0.4.3：off 模式启动时什么都不动（不杀进程、不清系统代理）。
+pac/system 模式：App 启动 800ms 后（后台线程）+ 每次 start_proxy 前
   → find_foreign_proxies()   扫描 ps -axo pid=,args=
   → SIGTERM 全部 → 等 1.5s → 仍存活者 SIGKILL
-  → set_system_proxy(false)  把系统代理恢复为"未设置"
+  → disable_all_proxy()      关闭并复位代理/PAC
 ```
 
 匹配名单（`FOREIGN_PROXY_APPS` + `FOREIGN_PROXY_CORES`）：FlClash、Clash Verge、ClashX、
@@ -277,7 +288,8 @@ Tauri 的 `#[tauri::command]` **默认同步执行在主线程**，任何阻塞 
 | `ssh_exec` / `ssh_connect` | SSH 建连 + 认证 | 10~20s |
 | `proxy_api` | TCP 直连 mihomo API（read timeout 15s） | 高频调用 |
 | `fetch_subscription` | `curl` 拉订阅 | 15s |
-| `set_system_proxy` | `networksetup` | 秒级 |
+| `set_system_proxy` | `networksetup`（PAC/全局代理下发） | 秒级 |
+| `check_dns` / `repair_dns` | 真发 DNS 探测（每台 1.2s 超时）/ `networksetup -setdnsservers` | 秒级 |
 | `save_config` | 热更新要调 mihomo API | 秒级 |
 | `check_conflicts` / `kill_foreign_proxies` / `list_foreign_proxies` | `ps` 扫描 + SIGTERM 等待 | 1.5s |
 
@@ -311,11 +323,16 @@ Tauri 的 `#[tauri::command]` **默认同步执行在主线程**，任何阻塞 
 │   ├── src/
 │   │   ├── main.rs          二进制入口（4 行）
 │   │   ├── lib.rs           组合根：命令注册、冲突检测、代理启停、SSH 命令、退出钩子
-│   │   ├── mihomo.rs        内核管理：配置生成、进程生命周期、特权控制器
-│   │   ├── config.rs        配置持久化、键名兼容、订阅解析、SSRF 校验
+│   │   ├── mihomo.rs        内核管理：配置生成、进程生命周期、规则引擎
+│   │   ├── config.rs        配置持久化、键名兼容、订阅解析、SSRF 校验、entryMode
 │   │   ├── apps.rs          macOS App/进程扫描与分类
 │   │   ├── ssh.rs           SSH 交互会话 + 非交互执行（expect 喂密码）
-│   │   ├── system_proxy.rs  系统代理读写（networksetup / scutil）
+│   │   ├── system_proxy.rs  流量入口读写（PAC / 全局代理 / scutil 对账）
+│   │   ├── pac.rs           PAC 白名单生成 + 回环 PAC 服务
+│   │   ├── dns_guard.rs     DNS 健康体检 + 改回 DHCP
+│   │   ├── ledger.rs        接管账本
+│   │   ├── auditor.rs       只读网络体检
+│   │   ├── updater.rs       双通道更新（local/github）
 │   │   ├── keychain.rs      macOS Keychain 封装
 │   │   ├── updater.rs       双通道更新（local / github）
 │   │   └── bin/

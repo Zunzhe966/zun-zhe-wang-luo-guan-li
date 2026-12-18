@@ -558,7 +558,8 @@ def test_start_proxy_rolls_back_when_system_proxy_verify_fails(tmp_path, monkeyp
     saved_config = {'nodes': [{'name': 'n1', 'server': '1.2.3.4', 'port': 443, 'uuid': 'u',
                                'network': 'tcp', 'tls': True, 'udp': True, 'flow': '',
                                'fingerprint': 'chrome', 'publicKey': '', 'shortId': '', 'sni': ''}],
-                    'selectedNode': 'n1', 'systemProxy': True, 'apps': [], 'domainRules': []}
+                    'selectedNode': 'n1', 'systemProxy': True, 'entryMode': 'system',
+                    'apps': [], 'domainRules': []}
     monkeypatch.setattr(server, 'read_config', lambda: dict(saved_config))
     monkeypatch.setattr(server, 'write_config', lambda cfg: None)
     monkeypatch.setattr(server, 'mihomo_running', lambda: False)
@@ -570,6 +571,8 @@ def test_start_proxy_rolls_back_when_system_proxy_verify_fails(tmp_path, monkeyp
     monkeypatch.setattr(server, 'set_system_proxy',
                         lambda enable=True, port=7891: {'enabled': enable, 'allOk': False,
                                                         'mismatched': ['Wi-Fi'], 'services': []})
+    # 测试不应真去关系统 PAC
+    monkeypatch.setattr(server, 'clear_pac_only', lambda: [])
     # 回滚本身用真账本（tmp_path 已隔离）
     r = server.call_tool('start_proxy', {})
     assert r['ok'] is False
@@ -642,10 +645,11 @@ def test_reapply_takeover_guardrails(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'mihomo_running', lambda: False)
     r = server.call_tool('reapply_takeover', {})
     assert r['ok'] is False and '未在运行' in r['error']
-    # 内核在跑 + 接管意图 systemProxy=true（系统代理模式）→ set(True) 设回指向 7891
+    # 内核在跑 + 入口模式 system → set(True) 设回指向 7891
     monkeypatch.setattr(server, 'mihomo_running', lambda: True)
     calls = []
-    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': True})
+    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': True, 'entryMode': 'system'})
+    monkeypatch.setattr(server, 'clear_pac_only', lambda: [])
     monkeypatch.setattr(server, 'set_system_proxy',
                         lambda enable=True, port=7891: calls.append(enable) or
                         {'allOk': True, 'mismatched': [], 'services': []})
@@ -663,11 +667,13 @@ def test_reapply_takeover_tunnel_mode_restores_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(server.subprocess, 'run', _networksetup_full())
     server.ledger_begin('mcp:start_proxy')
     monkeypatch.setattr(server, 'mihomo_running', lambda: True)
-    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': False})  # 历史意图 false
+    monkeypatch.setattr(server, 'read_config',
+                        lambda: {'systemProxy': False, 'entryMode': 'system'})  # 历史意图 false
     calls = []
     monkeypatch.setattr(server, 'set_system_proxy',
                         lambda *a, **kw: calls.append((a, kw)) or
                         {'allOk': True, 'mismatched': [], 'services': []})
+    monkeypatch.setattr(server, 'clear_pac_only', lambda: [])
     monkeypatch.setattr(server, 'system_proxy_enabled', lambda: False)
     r = server.call_tool('reapply_takeover', {})
     assert r['ok'] is True
@@ -711,7 +717,7 @@ def test_p1a_start_proxy_always_opens_entrance(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'LEDGER_PATH', path)
     monkeypatch.setattr(server.subprocess, 'run', _networksetup_full())
     # 意图为 false（v0.3.1 时代残留），但接管必须照开入口
-    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': False})
+    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': False, 'entryMode': 'system'})
     saved = []
     monkeypatch.setattr(server, 'write_config', lambda cfg: saved.append(dict(cfg)))
     calls = []
@@ -733,7 +739,7 @@ def test_p1a_start_entrance_failure_rolls_back(tmp_path, monkeypatch):
     path = str(tmp_path / 'ledger.json')
     monkeypatch.setattr(server, 'LEDGER_PATH', path)
     monkeypatch.setattr(server.subprocess, 'run', _networksetup_full())
-    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': False})
+    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': False, 'entryMode': 'system'})
     monkeypatch.setattr(server, 'write_config', lambda cfg: None)
     monkeypatch.setattr(server, 'mihomo_running', lambda: False)
     monkeypatch.setattr(server, 'regenerate_config', lambda: None)
@@ -753,7 +759,7 @@ def test_p1a_running_branch_reopens_entrance(tmp_path, monkeypatch):
     path = str(tmp_path / 'ledger.json')
     monkeypatch.setattr(server, 'LEDGER_PATH', path)
     monkeypatch.setattr(server.subprocess, 'run', _networksetup_full())
-    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': False})
+    monkeypatch.setattr(server, 'read_config', lambda: {'systemProxy': False, 'entryMode': 'system'})
     saved = []
     monkeypatch.setattr(server, 'write_config', lambda cfg: saved.append(dict(cfg)))
     calls = []
@@ -761,6 +767,7 @@ def test_p1a_running_branch_reopens_entrance(tmp_path, monkeypatch):
                         lambda enable=True, port=7891: calls.append(enable) or
                         {'allOk': True, 'mismatched': [], 'services': []})
     monkeypatch.setattr(server, 'system_proxy_enabled', lambda: False)
+    monkeypatch.setattr(server, 'entry_active', lambda: False)
     monkeypatch.setattr(server, 'mihomo_running', lambda: True)
     r = server.call_tool('start_proxy', {})
     assert r['ok'] is True
@@ -774,3 +781,97 @@ def test_p14_tools_registered():
     assert 'restore_network' in names and 'reapply_takeover' in names
     assert server._TOOL_SCHEMAS['restore_network'] == server._tool_schema()
     assert server._TOOL_SCHEMAS['reapply_takeover'] == server._tool_schema()
+
+
+# ── v0.4.3 流量入口模式（off/pac/system）与 MCP 对齐 ──────────────────────
+
+def test_entry_mode_defaults_to_off_and_unknown_normalizes():
+    assert server.entry_mode_of({}) == 'off'
+    assert server.entry_mode_of({'entryMode': 'bogus'}) == 'off'
+    assert server.entry_mode_of({'entryMode': 'pac'}) == 'pac'
+    assert server.entry_mode_of({'entryMode': 'system'}) == 'system'
+    assert server.normalize_entry_mode('WHITELIST') == 'pac'
+    assert server.normalize_entry_mode(None) == 'off'
+
+
+def test_entry_active_counts_pac_and_global_but_not_nothing(monkeypatch):
+    def fake(out):
+        monkeypatch.setattr(server.subprocess, 'run',
+                            lambda cmd, **kw: _Proc(stdout=out))
+    fake('ProxyAutoConfigEnable : 1\nHTTPEnable : 0\nSOCKSEnable : 0\n')
+    assert server.entry_active() is True
+    assert server.system_proxy_enabled() is False, '全局三件套口径不应把 PAC 算进去'
+    fake('ProxyAutoConfigEnable : 0\nHTTPEnable : 0\nSOCKSEnable : 0\n')
+    assert server.entry_active() is False
+
+
+def test_pac_whitelist_comes_only_from_domain_rules():
+    cfg = {'domainRules': [
+        {'domain': 'GitHub.com', 'target': 'proxy'},
+        {'domain': 'bilibili.com', 'target': 'direct'},
+        {'domain': 'openai.com', 'target': '节点A'},
+        {'domain': 'bad.com";return"PROXY 1:1', 'target': 'proxy'},
+        {'domain': '', 'target': 'proxy'},
+    ]}
+    d = server.proxy_domains_from_config_py(cfg)
+    assert 'github.com' in d and 'openai.com' in d
+    assert 'bilibili.com' not in d
+    assert all('"' not in x for x in d)
+    assert server.proxy_domains_from_config_py({}) == [], '无规则时不得偷偷塞默认名单'
+
+
+def test_build_pac_is_fail_open():
+    pac = server.build_pac_py(7891, ['github.com'])
+    assert 'return "PROXY 127.0.0.1:7891; DIRECT";' in pac
+    assert pac.count('return ') == 2
+    assert 'return "DIRECT";' in pac
+
+
+def test_apply_pac_rejects_empty_whitelist(monkeypatch):
+    try:
+        server.apply_pac(7891, {'domainRules': []})
+        raise AssertionError('空白名单必须报错，不得下发全 DIRECT 的假 PAC')
+    except RuntimeError as e:
+        assert '白名单为空' in str(e)
+
+
+def test_entry_mode_off_start_proxy_never_touches_system(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, 'LEDGER_PATH', str(tmp_path / 'ledger.json'))
+    cfg = {'entryMode': 'off', 'systemProxy': True,
+           'nodes': [{'name': 'n1', 'server': '203.0.113.7', 'port': 443, 'uuid': 'u'}]}
+    monkeypatch.setattr(server, 'read_config', lambda: dict(cfg))
+    monkeypatch.setattr(server, 'write_config', lambda c: None)
+    monkeypatch.setattr(server, 'mihomo_running', lambda: False)
+    monkeypatch.setattr(server, 'regenerate_config', lambda: None)
+    monkeypatch.setattr(server, 'start_mihomo', lambda: 4242)
+    touched = []
+    monkeypatch.setattr(server, 'set_system_proxy',
+                        lambda *a, **kw: touched.append(('system', a, kw)))
+    monkeypatch.setattr(server, 'apply_pac',
+                        lambda *a, **kw: touched.append(('pac', a, kw)))
+    monkeypatch.setattr(server, 'disable_entry',
+                        lambda *a, **kw: touched.append(('disable', a, kw)) or [])
+    monkeypatch.setattr(server, 'ledger_begin', lambda *a, **kw: touched.append(('ledger', a, kw)))
+    r = server.call_tool('start_proxy', {})
+    assert r['ok'] is True and r['entryMode'] == 'off'
+    assert touched == [], f'off 模式不得改系统入口/记账，实际: {touched}'
+    assert 'off' in r['message']
+
+
+def test_pac_mode_start_proxy_applies_pac(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, 'LEDGER_PATH', str(tmp_path / 'ledger.json'))
+    cfg = {'entryMode': 'pac', 'nodes': [{'name': 'n1', 'server': '203.0.113.7', 'port': 443, 'uuid': 'u'}],
+           'domainRules': [{'domain': 'github.com', 'target': 'proxy'}]}
+    monkeypatch.setattr(server, 'read_config', lambda: dict(cfg))
+    monkeypatch.setattr(server, 'write_config', lambda c: None)
+    monkeypatch.setattr(server, 'mihomo_running', lambda: False)
+    monkeypatch.setattr(server, 'regenerate_config', lambda: None)
+    monkeypatch.setattr(server, 'start_mihomo', lambda: 4242)
+    monkeypatch.setattr(server, 'stop_mihomo', lambda: None)
+    calls = []
+    monkeypatch.setattr(server, 'apply_pac',
+                        lambda port=7891, cfg=None: calls.append(('pac', port)) or
+                        {'pacUrl': 'http://127.0.0.1:18090/proxy.pac', 'allOk': True, 'mismatched': [], 'services': []})
+    r = server.call_tool('start_proxy', {})
+    assert r['ok'] is True and r['entryMode'] == 'pac'
+    assert calls == [('pac', 7891)]

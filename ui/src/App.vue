@@ -23,7 +23,7 @@
       </div>
     </aside>
     <main class="main">
-      <Dashboard v-if="view === 'dashboard'" :status="status" :config="config" :proxy-busy="proxyBusy" :proxy-error="proxyError" @start="startProxy" @stop="stopProxy" @toggle-system-proxy="toggleSystemProxy" />
+      <Dashboard v-if="view === 'dashboard'" :status="status" :config="config" :proxy-busy="proxyBusy" :proxy-error="proxyError" :dns="dns" :dns-busy="dnsBusy" @start="startProxy" @stop="stopProxy" @toggle-system-proxy="toggleSystemProxy" @check-dns="checkDns" @repair-dns="repairDns" @nav="view = $event" />
       <AppsView v-else-if="view === 'apps'" :apps="apps" :nodes="config?.nodes || []" @change="applyApps" @refresh="refreshApps" />
       <ServersView v-else-if="view === 'servers'" :config="config" @update="saveConfig" @select-server="selectSshServer" @delete-server="deleteSshServer" @nav="view = 'ssh'" />
       <ServerDashboard v-else-if="view === 'server-dashboard'" :config="config" @goto-servers="view = 'servers'" />
@@ -55,6 +55,11 @@ const config = ref(null);
 const apps = ref([]);
 const proxyBusy = ref(false);
 const proxyError = ref('');
+// v0.4.2 DNS 健康：App 侧持有唯一一份状态，Dashboard 只读展示 + 触发。
+// 为什么放在 App 而不是 Dashboard：自动启动代理前要先确认 DNS 能用，
+// 这一步必须在 App 层做（否则每次开 App 都会先接管再报错）。
+const dns = ref(null);
+const dnsBusy = ref(false);
 const navs = [
   { id: 'dashboard', label: '总览', icon: '⌂' },
   { id: 'connections', label: '实时连接', icon: '⇅' },
@@ -146,12 +151,40 @@ async function stopProxy() {
     proxyBusy.value = false;
   }
 }
+async function checkDns() {
+  if (dnsBusy.value) return;
+  dnsBusy.value = true;
+  try {
+    dns.value = await invoke('check_dns');
+  } catch (e) {
+    console.error('check dns failed', e);
+    dns.value = { ok: false, servers: [], failing: [], note: '检测失败：' + e, lookedPinned: false, manualServices: [] };
+  } finally {
+    dnsBusy.value = false;
+  }
+}
+
+async function repairDns() {
+  if (dnsBusy.value) return;
+  dnsBusy.value = true;
+  try {
+    const msg = await invoke('repair_dns');
+    toast(msg, 'success');
+  } catch (e) {
+    toast('修复 DNS 失败：' + e, 'error');
+  } finally {
+    dnsBusy.value = false;
+  }
+  await checkDns();
+  await refresh();
+}
+
 async function toggleSystemProxy(enabled) {
   try {
     const r = await invoke('set_system_proxy', { enabled });
     // P1-A：系统代理是接管期唯一流量入口——内核在跑时手动关闭 = 引擎空转，如实提醒
     if (!enabled && status.value?.proxyRunning) {
-      toast('已关闭流量入口：代理内核仍在运行，但浏览器等 App 的流量不再经过分流引擎（实时连接将为空）。重新点「启动代理」即可恢复接管。', 'warn');
+      toast('已关闭分流入口：代理内核仍在运行，但系统不再把任何域名交给它（实时连接将为空，全部流量直连）。重新点「启动代理」即可恢复接管。', 'warn');
     }
     // P0-1：部分服务未达标时如实提示，不再默认"成功"
     if (r && r.allOk === false && r.mismatched && r.mismatched.length) {
@@ -237,24 +270,36 @@ async function deleteSshServer(serverId) {
 onMounted(async () => {
   // 先拉轻量数据（状态+配置），界面立即可用。
   await refresh();
-  
-  // 自动启动代理：无论之前状态如何，打开 App 就把代理和系统代理启动好。
-  // 这是用户核心诉求：打开就可用，不需要手动点"启动"。
-  if (!status.value?.proxyRunning) {
-    console.log('[App] 代理未运行，自动启动...');
+  // v0.4.2：先做 DNS 体检——DNS 坏了就谈不上网，更不能"自动接管"把故障叠起来。
+  await checkDns();
+
+  // 自动启动代理：无论之前状态如何，打开 App 就把内核启动好。
+  // v0.4.3：入口模式 off（默认）只启动内核/端口，不改系统网络设置，也不被 DNS 体检拦。
+  const mode = String(config.value?.entryMode || 'off').toLowerCase();
+  if (mode !== 'off' && dns.value && dns.value.ok === false) {
+    // 只有会下发系统入口（pac/system）时才拦：把"DNS 坏 + 入口指死"叠加起来才是灾难
+    proxyError.value =
+      'DNS 解析异常，已跳过自动接管：' + dns.value.note +
+      (dns.value.manualServices?.length ? '（把 ' + dns.value.manualServices.join('、') + ' 的 DNS 改回「自动获取」，或点上方「修复 DNS」）' : '');
+    console.warn('[App] DNS 异常，跳过自动启动');
+  } else if (!status.value?.proxyRunning) {
+    console.log('[App] 内核未运行，自动启动...');
     await startProxy();
-  } else if (!status.value?.systemProxy) {
-    // 代理在跑但系统代理没开（如 App 重启后），立即开启
-    console.log('[App] 代理在跑但系统代理未开，自动开启...');
+  } else if (mode !== 'off' && !status.value?.systemProxy) {
+    // 代理在跑但系统入口没开（如 App 重启后），立即补开（仅 pac/system 模式）
+    console.log('[App] 内核在跑但入口未开，自动开启...');
     await toggleSystemProxy(true);
   }
   
   // App 扫描放后台异步跑，不阻塞首屏
   refreshApps();
   // 定时器只做轻量状态轮询；只有停留在软件分流页时才刷新 App 运行状态
+  let tick = 0;
   timer = setInterval(() => {
     refresh();
     if (view.value === 'apps') refreshApps();
+    // DNS 每 ~60 秒复检一次：网络切换（换个 Wi-Fi / 拔网线）后能及时发现
+    if (++tick % 12 === 0) checkDns();
   }, 5000);
 });
 onUnmounted(() => clearInterval(timer));

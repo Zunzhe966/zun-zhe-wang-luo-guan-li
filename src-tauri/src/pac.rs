@@ -31,22 +31,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// PAC 默认端口（起不来会顺延 10 个）
 pub const PAC_PORT: u16 = 18080;
 
-/// 用户没有配任何域名规则时的默认白名单：只覆盖"确定需要出海"的常见站点。
-/// 刻意保持小：名单越小，内核故障时的影响面越小——这正是本次改造的目的。
-pub const DEFAULT_PROXY_DOMAINS: &[&str] = &[
-    "openai.com",
-    "anthropic.com",
-    "claude.ai",
-    "github.com",
-    "githubusercontent.com",
-    "google.com",
-    "gstatic.com",
-    "youtube.com",
-    "x.com",
-    "twitter.com",
-    "telegram.org",
-    "wikipedia.org",
-];
+/// 默认白名单已移除（v0.4.3）。
+/// 旧实现：没有域名规则时退回 12 条内置默认名单 → 但这些域名在 mihomo 规则里
+/// 没有对应 PROXY 规则，进 7891 后仍会落到 MATCH,DIRECT——"白名单"名不副实，
+/// 还会让用户以为已经代理。现在白名单只来自用户明确的「域名分流」规则，
+/// 与内核规则同源（target≠direct），不再有第二份名单。
 
 /// 净化域名，只保留域名合法字符。
 /// 与 mihomo 规则侧同一立场：外部输入若含引号/反斜杠/换行，会注入 PAC JS。
@@ -105,10 +94,8 @@ pub fn proxy_domains_from_config(cfg: &crate::config::AppConfig) -> Vec<String> 
             out.push(d);
         }
     }
-    if out.is_empty() {
-        // 没有任何规则 → 用默认小名单，避免"开了代理却什么都不生效"的空转
-        return DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect();
-    }
+    // v0.4.3：不再兜底内置名单（见 DEFAULT 说明）。空 = 白名单为空，
+    // 由 apply_pac_mode 明确报错，而不是假装代理了 12 个站点。
     out
 }
 
@@ -329,11 +316,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_rules_fall_back_to_default_whitelist() {
+    fn empty_rules_yield_empty_whitelist() {
+        // v0.4.3 回归锁：没有域名规则 → 白名单必须为空，不得悄悄塞进"默认名单"
+        // （默认名单里的站点在 mihomo 规则里没有 PROXY 规则，是假代理）。
         let cfg = crate::config::AppConfig::default();
-        let d = proxy_domains_from_config(&cfg);
-        assert!(!d.is_empty(), "空规则时应给默认小名单，避免空转");
-        assert!(d.contains(&"github.com".to_string()));
+        assert!(proxy_domains_from_config(&cfg).is_empty());
+        let pac = build_pac(7891, &proxy_domains_from_config(&cfg));
+        assert!(pac.contains("var white = [];"));
+        assert!(pac.contains("return \"DIRECT\";"));
     }
 
     #[test]

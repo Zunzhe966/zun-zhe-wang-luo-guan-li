@@ -369,6 +369,252 @@ def set_system_proxy(enable, port=7891):
             'mismatched': mismatched, 'services': states}
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# v0.4.3 流量入口模式（与 Rust config::normalize_entry_mode / lib.rs::apply_entry 同语义）
+#   off    —— 默认：只提供本地端口，不改系统网络设置（不写代理/PAC/DNS）
+#   pac    —— 白名单 PAC（域名规则 target≠direct），失败自动回退直连（fail-open）
+#   system —— 传统全局系统代理指向 127.0.0.1:7891（按软件分流依赖它）
+# ─────────────────────────────────────────────────────────────────────────────
+PAC_PORT = 18090
+_pac_state = {'body': None, 'server': None, 'url': None}
+
+
+def normalize_entry_mode(raw):
+    v = str(raw or '').strip().lower()
+    if v in ('pac', 'whitelist', 'whitelist-pac'):
+        return 'pac'
+    if v in ('system', 'global', 'system-proxy'):
+        return 'system'
+    return 'off'
+
+
+def entry_mode_of(cfg):
+    if not isinstance(cfg, dict):
+        return 'off'
+    return normalize_entry_mode(cfg.get('entryMode', 'off'))
+
+
+def entry_active():
+    """流量入口是否生效：PAC 或全局 HTTP/SOCKS 代理任一开着。
+    与 Rust system_proxy::entry_active 同口径。
+    注意：verify_system_proxy 仍用 system_proxy_enabled()（只认全局三件套），别混用。"""
+    try:
+        out = subprocess.run(['/usr/sbin/scutil', '--proxy'],
+                             capture_output=True, text=True, timeout=5).stdout
+        return ('HTTPEnable : 1' in out or 'SOCKSEnable : 1' in out
+                or 'ProxyAutoConfigEnable : 1' in out)
+    except Exception:
+        return False
+
+
+def sanitize_domain_py(value):
+    """只保留域名合法字符（与 Rust pac::sanitize_domain 同口径），防注入 PAC JS。"""
+    return ''.join(ch for ch in str(value or '').strip().lower()
+                   if ch.isalnum() or ch in '.-_')
+
+
+def proxy_domains_from_config_py(cfg):
+    """白名单 = 域名规则里 target≠direct 且域名合法的项（与 Rust 同口径，无内置默认名单）。"""
+    out = []
+    for rule in (cfg or {}).get('domainRules') or []:
+        if not isinstance(rule, dict):
+            continue
+        if str(rule.get('target', '')).strip() == 'direct':
+            continue
+        d = sanitize_domain_py(rule.get('domain'))
+        if d and '.' in d and d not in out:
+            out.append(d)
+    return out
+
+
+def build_pac_py(proxy_port, domains):
+    arr = ','.join('"%s"' % d for d in domains)
+    return ('// 尊者网络管理 自动生成，请勿手改。\n'
+            '// 命中白名单走代理；连不上代理时自动回退直连（fail-open）。\n'
+            'function FindProxyForURL(url, host) {\n'
+            '  host = host.toLowerCase();\n'
+            '  var white = [' + arr + '];\n'
+            '  for (var i = 0; i < white.length; i++) {\n'
+            '    var d = white[i];\n'
+            '    if (host === d || dnsDomainIs(host, "." + d)) {\n'
+            '      return "PROXY 127.0.0.1:' + str(proxy_port) + '; DIRECT";\n'
+            '    }\n'
+            '  }\n'
+            '  return "DIRECT";\n'
+            '}\n')
+
+
+def ensure_pac_server(body):
+    """在本机回环起 PAC 服务（幂等，内容可热更新）。返回 PAC URL。"""
+    import http.server
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith('/proxy.pac'):
+                data = (_pac_state.get('body') or '').encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/x-ns-proxy-autoconfig')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    if _pac_state.get('server') is not None:
+        _pac_state['body'] = body
+        return _pac_state['url']
+    for port in range(PAC_PORT, PAC_PORT + 10):
+        try:
+            srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        except OSError:
+            continue
+        _pac_state.update({'body': body, 'server': srv,
+                           'url': f'http://127.0.0.1:{port}/proxy.pac'})
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return _pac_state['url']
+    raise RuntimeError('PAC 服务无法绑定本机回环端口')
+
+
+def stop_pac_server():
+    srv = _pac_state.get('server')
+    if srv is not None:
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
+    _pac_state.update({'body': None, 'server': None, 'url': None})
+
+
+def reset_channel_residue(svc, get_flag, set_flag, state_flag):
+    """关闭一条全局代理通道，并把脏服务器地址复位为 127.0.0.1:0（与 Rust 同语义）。"""
+    try:
+        p = subprocess.run(['/usr/sbin/networksetup', get_flag, svc],
+                           capture_output=True, text=True, timeout=10)
+        server = ''
+        if p.returncode == 0:
+            for line in p.stdout.splitlines():
+                t = line.strip()
+                if t.startswith('Server:'):
+                    server = t.split(':', 1)[1].strip()
+        if server and server != '127.0.0.1':
+            subprocess.run(['/usr/sbin/networksetup', set_flag, svc, '127.0.0.1', '0'],
+                           capture_output=True, text=True, timeout=15)
+    except Exception:
+        pass
+    try:
+        subprocess.run(['/usr/sbin/networksetup', state_flag, svc, 'off'],
+                       capture_output=True, text=True, timeout=15)
+    except Exception:
+        pass
+
+
+def _read_autoproxy(svc):
+    try:
+        p = subprocess.run(['/usr/sbin/networksetup', '-getautoproxyurl', svc],
+                           capture_output=True, text=True, timeout=10)
+    except Exception:
+        return False, ''
+    enabled, url = False, ''
+    if p.returncode != 0:
+        return enabled, url
+    for line in p.stdout.splitlines():
+        t = line.strip()
+        if t.startswith('URL:'):
+            url = t.split(':', 1)[1].strip()
+        elif t.startswith('Enabled:'):
+            enabled = t.split(':', 1)[1].strip().lower() == 'yes'
+    return enabled, url
+
+
+def apply_pac(port=7891, cfg=None):
+    """按白名单下发 PAC（与 Rust system_proxy::apply_pac 同语义）并逐服务读回对账。"""
+    cfg = cfg if isinstance(cfg, dict) else read_config()
+    domains = proxy_domains_from_config_py(cfg)
+    if not domains:
+        raise RuntimeError('PAC 白名单为空：请先在「域名分流」里添加 target=代理 的域名规则；'
+                           '若不希望改系统设置，把入口模式设为「不改系统设置（仅端口）」')
+    services = list_network_services()
+    if not services:
+        raise RuntimeError('未检测到网络服务，无法下发 PAC 配置')
+    url = ensure_pac_server(build_pac_py(port, domains))
+    states, mismatched = [], []
+    for svc in services:
+        errors = []
+        for get_flag, set_flag, state_flag in (
+                ('-getwebproxy', '-setwebproxy', '-setwebproxystate'),
+                ('-getsecurewebproxy', '-setsecurewebproxy', '-setsecurewebproxystate'),
+                ('-getsocksfirewallproxy', '-setsocksfirewallproxy', '-setsocksfirewallproxystate')):
+            reset_channel_residue(svc, get_flag, set_flag, state_flag)
+        for flag, extra in (('-setautoproxyurl', [url]), ('-setautoproxystate', ['on'])):
+            try:
+                p = subprocess.run(['/usr/sbin/networksetup', flag, svc] + extra,
+                                   capture_output=True, text=True, timeout=15)
+                if p.returncode != 0:
+                    errors.append(f'{flag}: {p.stderr.strip()}')
+            except Exception as e:
+                errors.append(f'{flag}: {e}')
+        en, u = _read_autoproxy(svc)
+        ok = en and u == url and not errors
+        states.append({'service': svc, 'enabled': en, 'url': u, 'ok': ok, 'errors': errors})
+        if not ok:
+            mismatched.append(svc)
+    return {'pacUrl': url, 'services': states, 'allOk': not mismatched, 'mismatched': mismatched}
+
+
+def clear_pac_only():
+    """只关 PAC（不动已还原的全局代理条），返回错误清单。"""
+    errs = []
+    try:
+        services = list_network_services()
+    except Exception as e:
+        return [f'枚举网络服务失败: {e}']
+    for svc in services:
+        try:
+            p = subprocess.run(['/usr/sbin/networksetup', '-setautoproxystate', svc, 'off'],
+                               capture_output=True, text=True, timeout=15)
+            if p.returncode != 0:
+                errs.append(f'{svc}: PAC 关闭失败 {p.stderr.strip()}')
+        except Exception as e:
+            errs.append(f'{svc}: PAC 关闭失败 {e}')
+    stop_pac_server()
+    return errs
+
+
+def disable_entry():
+    """统一收尾：关 PAC + 关全局代理并清脏地址（与 Rust disable_all_proxy 同语义）。"""
+    errs = clear_pac_only()
+    try:
+        services = list_network_services()
+    except Exception as e:
+        errs.append(f'枚举网络服务失败: {e}')
+        return errs
+    for svc in services:
+        for get_flag, set_flag, state_flag in (
+                ('-getwebproxy', '-setwebproxy', '-setwebproxystate'),
+                ('-getsecurewebproxy', '-setsecurewebproxy', '-setsecurewebproxystate'),
+                ('-getsocksfirewallproxy', '-setsocksfirewallproxy', '-setsocksfirewallproxystate')):
+            reset_channel_residue(svc, get_flag, set_flag, state_flag)
+    return errs
+
+
+def apply_entry_mode(cfg, port=7891):
+    """按 entry_mode 下发流量入口（与 Rust lib.rs::apply_entry 同语义），三模式互斥。"""
+    mode = entry_mode_of(cfg)
+    if mode == 'pac':
+        return apply_pac(port, cfg)
+    if mode == 'system':
+        # 与 Rust 一致：切 system 前先清 PAC（否则两套入口同时生效）
+        clear_pac_only()
+        return set_system_proxy(True, port)
+    return {'enabled': False, 'allOk': True, 'mismatched': [], 'services': []}
+
+
 def _snake_to_camel(s):
     """snake_case → camelCase，与 Rust config.rs 的 normalize_keys_to_camel 对齐。"""
     if '_' not in s:
@@ -403,6 +649,24 @@ def read_config():
 
 
 def write_config(cfg):
+    # 主线护栏（与 Rust config::save 同口径）：禁止把"有节点/服务器/订阅"的配置整份清成空。
+    # 命中即先留快照再拒绝，避免智能体侧一次误写把用户节点抹掉。
+    try:
+        with open(CONFIG_PATH) as f:
+            old = _normalize_keys(json.load(f))
+        had = bool(old.get('nodes')) or bool(old.get('servers')) or bool(old.get('subscriptionUrl'))
+        wiped = (not cfg.get('nodes')) and (not cfg.get('servers')) and (not cfg.get('subscriptionUrl'))
+        if had and wiped:
+            bak = f'{CONFIG_PATH}.bak.{int(time.time())}'
+            shutil.copy2(CONFIG_PATH, bak)
+            with open(f'{CONFIG_PATH}.audit.log', 'a') as f:
+                f.write(f'ts={int(time.time())} 拒绝清空写入(MCP) | 旧 nodes={len(old.get("nodes") or [])} '
+                        f'subscription={bool(old.get("subscriptionUrl"))}\n')
+            raise RuntimeError(f'拒绝清空写入：旧配置有节点/订阅，本次写入把它们全清空了；'
+                               f'旧配置已快照为 {bak}')
+    except FileNotFoundError:
+        pass
+
     # 原子写：临时文件+rename，防止与 Rust(App) 并发写时出现半截 JSON
     tmp = CONFIG_PATH + '.tmp'
     with open(tmp, 'w') as f:
@@ -2384,7 +2648,8 @@ def call_tool(name, args):
         # systemProxy 用【真实】系统状态（scutil），而非 config 里的意图字段，
         # 否则 App 重启后 config 仍是 true 但实际代理已关，会误导调用方。
         result = {'running': running, 'selectedNode': selected,
-                  'systemProxy': system_proxy_enabled(),
+                  # v0.4.3：与 Rust AppStatus 同口径——入口生效 = PAC 或全局代理任一开着
+                  'systemProxy': entry_active(), 'entryMode': entry_mode_of(cfg),
                   # P1-3：如实暴露接管状态——未结账本（异常退出残留）与确认模式开关
                   'openLedger': ledger_open_session() is not None,
                   'confirmTakeover': bool(cfg.get('confirmTakeover')) if 'error' not in cfg else False,
@@ -2408,66 +2673,74 @@ def call_tool(name, args):
                                 'mismatched': mismatched, 'services': states}
         return result
     elif name == 'start_proxy':
+        # v0.4.3：入口模式与 Rust start_proxy 同语义
+        #   off    → 只启动内核/端口，绝不下发任何系统代理/PAC，也不记账
+        #   pac    → 记账 + 下发白名单 PAC（失败回滚）
+        #   system → 记账 + 下发全局系统代理（失败回滚）
+        cfg0 = read_config()
+        mode = entry_mode_of(cfg0)
         if mihomo_running():
-            # P1-A（与 Rust start_proxy 同语义）：接管生效中达标态恒为
-            # "系统代理开着指向本程序端口"——TUN 不承载流量（auto-route=false
-            # 红线冻结），系统代理是引擎唯一流量入口，入口关着 = 内核空转。
-            # 旧逻辑按 systemProxy=false 反而"关掉多余系统代理"，把接管态归回
-            # 空转态（用户看不到任何真实连接的根因），已废弃。
-            actual = system_proxy_enabled()
-            cfg0 = read_config()
-            if not actual:
+            if mode == 'off':
+                if 'error' not in cfg0 and cfg0.get('userStopped'):
+                    cfg0['userStopped'] = False
+                    try:
+                        write_config(cfg0)
+                    except Exception as e:
+                        print(f'[start_proxy] WARN 意图落盘失败: {e}', file=sys.stderr)
+                return {'ok': True, 'entryMode': 'off',
+                        'message': '内核已在运行（入口模式 off：不改系统设置，仅提供本地端口 7892/7893/7891）'}
+            if not entry_active():
                 try:
-                    set_system_proxy(True)
-                    if 'error' not in cfg0 and not cfg0.get('systemProxy'):
-                        cfg0['systemProxy'] = True
-                    if 'error' not in cfg0:
-                        cfg0['userStopped'] = False  # P2-1：启动 = 期望运行，清停用仲裁标记
-                    if 'error' not in cfg0:
-                        try:
-                            write_config(cfg0)
-                        except Exception as e:
-                            print(f'[start_proxy] WARN 意图落盘失败: {e}', file=sys.stderr)
-                    return {'ok': True, 'message': '内核已在运行，已补开系统代理（接管入口）'}
+                    result = apply_entry_mode(cfg0)
+                    if not result.get('allOk', True):
+                        raise RuntimeError('入口下发未全部达标：' + '、'.join(result.get('mismatched') or ['见明细']))
                 except Exception as e:
-                    return {'ok': False, 'message': f'内核在运行但开系统代理失败: {e}'}
-            # 入口已开：意图对齐落盘（纠正历史 false，与 Rust 侧一致）；P2-1 清停用标记
-            if 'error' not in cfg0 and not cfg0.get('systemProxy'):
+                    return {'ok': False, 'message': f'内核在运行但下放入口失败: {e}'}
+            if 'error' not in cfg0:
                 cfg0['systemProxy'] = True
-            if 'error' not in cfg0:
                 cfg0['userStopped'] = False
-            if 'error' not in cfg0:
                 try:
                     write_config(cfg0)
                 except Exception as e:
                     print(f'[start_proxy] WARN 意图落盘失败: {e}', file=sys.stderr)
-            return {'ok': True, 'message': '代理已在运行'}
-        # P1-2 显式接管入口：内核即将启动+可能改系统代理 = 改变系统状态，
-        # 必须先记账（快照逐服务原值）再动手。失败路径结账，不留幽灵账本。
-        try:
-            ledger_begin('mcp:start_proxy')
-        except Exception as e:
-            print(f'[ledger] WARN begin 失败（本次接管不留账）: {e}', file=sys.stderr)
+            return {'ok': True, 'entryMode': mode, 'message': '内核已在运行，流量入口已就绪'}
+        take_over = mode != 'off'
+        if take_over:
+            # P1-2 显式接管入口：先记账（快照逐服务原值）再动手。
+            try:
+                ledger_begin('mcp:start_proxy')
+            except Exception as e:
+                print(f'[ledger] WARN begin 失败（本次接管不留账）: {e}', file=sys.stderr)
         try:
             regenerate_config()
             pid = start_mihomo()
         except Exception as e:
-            try:
-                ledger_settle(f'mcp:start_proxy 失败：{e}')
-            except Exception as le:
-                print(f'[ledger] WARN 启动失败后结账失败: {le}', file=sys.stderr)
+            if take_over:
+                try:
+                    ledger_settle(f'mcp:start_proxy 失败：{e}')
+                except Exception as le:
+                    print(f'[ledger] WARN 启动失败后结账失败: {le}', file=sys.stderr)
             raise
-        # P1-A（与 Rust start_proxy 同语义）：接管必开入口——内核起来后，
-        # 系统代理（唯一流量入口）必须打开并逐服务对账达标，不看历史意图。
-        # 不达标 = 半套秩序——宁可不启：停内核 + 按账本回放原值 + 结账 + 如实报错。
-        # 已知不可逆项（cleanup 杀的第三方进程）绝不假装恢复。
+        if not take_over:
+            # off 模式：内核起来即成功——不写系统代理/PAC，也不留账本
+            cfg2 = read_config()
+            if 'error' not in cfg2:
+                cfg2['systemProxy'] = False
+                cfg2['userStopped'] = False
+                try:
+                    write_config(cfg2)
+                except Exception as e:
+                    print(f'[start_proxy] WARN 意图落盘失败: {e}', file=sys.stderr)
+            return {'ok': True, 'pid': pid, 'entryMode': 'off',
+                    'message': '内核已启动（入口模式 off：不改系统设置，仅提供本地端口 7892/7893/7891）'}
+        # pac / system：下放流量入口并逐服务对账；不达标则回滚
         restore_note = ''
         try:
-            result = set_system_proxy(True)
-            if not result.get('allOk'):
+            result = apply_entry_mode(cfg0)
+            if not result.get('allOk', True):
                 mismatch = result.get('mismatched') or []
                 raise RuntimeError(
-                    f"系统代理设置未全部达标：{'、'.join(mismatch) if mismatch else '原因见对账明细'}")
+                    f"流量入口未全部达标：{'、'.join(mismatch) if mismatch else '原因见对账明细'}")
         except Exception as e:
             stop_mihomo()
             try:
@@ -2483,26 +2756,24 @@ def call_tool(name, args):
             except Exception as le:
                 restore_note = f'；且自动回滚异常：{le}'
             return {'ok': False, 'message': f'代理启动失败：{e}{restore_note}', 'rolledBack': False}
-        # 入口开成功并达标：意图对齐落盘（纠正历史 false）
         cfg2 = read_config()
-        if 'error' not in cfg2 and not cfg2.get('systemProxy'):
+        if 'error' not in cfg2:
             cfg2['systemProxy'] = True
-        if 'error' not in cfg2:
-            cfg2['userStopped'] = False  # P2-1：启动 = 期望运行，清停用仲裁标记
-        if 'error' not in cfg2:
+            cfg2['userStopped'] = False
             try:
                 write_config(cfg2)
             except Exception as e:
                 print(f'[start_proxy] WARN 意图落盘失败（不影响本次接管）: {e}', file=sys.stderr)
-        return {'ok': True, 'pid': pid, 'message': '代理已启动，系统代理已开并通过对账（接管入口就绪）'}
+        return {'ok': True, 'pid': pid, 'entryMode': mode,
+                'message': f'代理已启动，流量入口（{mode}）已下发并通过对账'}
     elif name == 'stop_proxy':
         stop_mihomo()
-        # 与 Rust 侧 stop_proxy 保持一致：停内核后必须关系统代理，
-        # 否则系统代理仍指向已关闭的 7891，导致用户断网。
+        # 与 Rust 侧 stop_proxy 保持一致：停内核后必须关入口（PAC + 全局代理），
+        # 否则入口仍指向已关闭的 7891 / 已停的 PAC 服务，导致用户断网。
         try:
-            set_system_proxy(False)
+            entry_errs = disable_entry()
         except Exception as e:
-            return {'ok': False, 'message': f'内核已停止，但关系统代理失败: {e}'}
+            return {'ok': False, 'message': f'内核已停止，但关闭流量入口失败: {e}'}
         # P2-1（v0.4.1 已修）：落盘 userStopped=true——App 看门狗读到此标记
         # 绝不 30 秒内复活内核（旧行为 PID 34747→40591 实锤"我停了它又活了"）。
         cfg = read_config()
@@ -2517,7 +2788,10 @@ def call_tool(name, args):
             ledger_settle('mcp:stop_proxy')
         except Exception as e:
             print(f'[ledger] WARN settle 失败: {e}', file=sys.stderr)
-        return {'ok': True, 'message': '代理已停止（已落盘 userStopped 仲裁标记，App 看门狗不会复活内核）'}
+        msg = '代理已停止（已落盘 userStopped 仲裁标记，App 看门狗不会复活内核）'
+        if entry_errs:
+            msg += '；部分入口关闭失败：' + '；'.join(entry_errs)
+        return {'ok': True, 'message': msg}
     elif name == 'list_nodes':
         cfg = read_config()
         if 'error' in cfg:
@@ -2743,20 +3017,30 @@ def call_tool(name, args):
         enabled = (args or {}).get('enabled')
         if not isinstance(enabled, bool):
             return {'error': 'enabled 必填（true/false），如 {"enabled":true}'}
+        cfg = read_config()
+        mode = entry_mode_of(cfg)
         try:
-            result = set_system_proxy(enabled)
+            if enabled:
+                # v0.4.3：按入口模式下发；off 模式不会写任何系统设置（返回 enabled=false）
+                result = apply_entry_mode(cfg)
+            else:
+                entry_errs = disable_entry()
+                result = {'enabled': False, 'allOk': not entry_errs,
+                          'mismatched': [], 'services': [], 'errors': entry_errs}
         except Exception as e:
             return {'ok': False, 'error': str(e)}
-        # 持久化意图到 config.systemProxy，与 Rust 侧 set_system_proxy 命令保持一致——
-        # 否则 App 重启后按旧意图恢复，实际状态与配置脱节。
-        cfg = read_config()
+        # 持久化意图到 config.systemProxy，与 Rust 侧 set_system_proxy 命令保持一致
         if 'error' not in cfg:
-            cfg['systemProxy'] = enabled
+            cfg['systemProxy'] = bool(enabled) and mode != 'off'
             write_config(cfg)
-        # P0-1：透出逐服务对账结果，不再只报"开没开"
-        return {'ok': True, 'systemProxy': system_proxy_enabled(),
-                'allOk': result.get('allOk'), 'mismatched': result.get('mismatched'),
-                'services': result.get('services')}
+        out = {'ok': True, 'entryMode': mode,
+               'systemProxy': entry_active(),
+               'allOk': result.get('allOk'), 'mismatched': result.get('mismatched'),
+               'services': result.get('services')}
+        if mode == 'off' and enabled:
+            out['note'] = ('入口模式为 off（不改系统设置）：只启动内核/端口，没有下发任何系统代理或 PAC。'
+                           '如需白名单或全局入口，请把 config.entryMode 设为 pac/system。')
+        return out
     elif name == 'restore_network':
         # P1-4 一键还原（与 Rust restore_network 同语义）：
         # 停内核 → 按账本 before 逐服务回放并结账 → 意图落盘 systemProxy=false。
@@ -2774,6 +3058,14 @@ def call_tool(name, args):
             return {'ok': False, 'error': f'还原过程异常：{e}'}
         if had_ledger:
             message = '代理内核已停止；系统代理已按接管前账本逐服务还原'
+            # v0.4.3：账本只记录 HTTP/HTTPS/SOCKS 三通道的原值，不含 PAC；
+            # 若本次接管用的是 pac 模式，还原后必须把 PAC 关掉，否则"还原"后入口还在。
+            try:
+                pac_errs = clear_pac_only()
+                if pac_errs:
+                    errs = list(errs) + pac_errs
+            except Exception as e:
+                errs = list(errs) + [f'关闭 PAC 失败：{e}']
             if errs:
                 message += f'；{len(errs)} 项还原失败：' + '；'.join(errs)
             if irreversible:
@@ -2782,12 +3074,12 @@ def call_tool(name, args):
             # 无账本 = 没有"接管前原值"可回，唯一诚实的动作是退回直连并说明局限
             notes = []
             try:
-                r = set_system_proxy(False)
-                if not r.get('allOk'):
-                    notes.append('部分服务未能确认关闭：' + '、'.join(r.get('mismatched') or ['见明细']))
+                entry_errs = disable_entry()
+                if entry_errs:
+                    notes.append('部分入口未能确认关闭：' + '；'.join(entry_errs))
             except Exception as e:
-                notes.append(f'关闭系统代理失败：{e}')
-            message = '无未结接管账本（本机未发生过接管或账本已结），代理内核已停止，系统代理已关闭回直连'
+                notes.append(f'关闭流量入口失败：{e}')
+            message = '无未结接管账本（本机未发生过接管或账本已结），代理内核已停止，流量入口已关闭回直连'
             if notes:
                 message += '；' + '；'.join(notes)
             message += '。若接管前的设置并非直连，请手动恢复'
@@ -2815,11 +3107,15 @@ def call_tool(name, args):
             return {'ok': False, 'error': '代理内核未在运行，无法归位（请改用 start_proxy 重新接管）'}
         if ledger_open_session() is None:
             return {'ok': False, 'error': '无未结接管账本，系统代理当前不归本程序管辖，拒绝改写'}
+        cfg = read_config()
+        mode = entry_mode_of(cfg)
+        if mode == 'off':
+            return {'ok': False, 'error': '入口模式为 off（不改系统设置），不存在需要归位的系统入口'}
         try:
-            result = set_system_proxy(True)
+            result = apply_entry_mode(cfg)
         except Exception as e:
             return {'ok': False, 'error': f'归位失败：{e}'}
-        return {'ok': True, 'systemProxy': system_proxy_enabled(),
+        return {'ok': True, 'entryMode': mode, 'systemProxy': entry_active(),
                 'allOk': result.get('allOk'), 'mismatched': result.get('mismatched'),
                 'services': result.get('services')}
     elif name == 'ssh_exec':

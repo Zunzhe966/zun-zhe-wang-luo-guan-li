@@ -139,6 +139,14 @@ pub struct AppConfig {
     /// 明确要停，绝不 30 秒内自动复活内核。start_proxy（含已运行分支）置回 false。
     #[serde(default, alias = "user_stopped")]
     pub user_stopped: bool,
+    /// v0.4.3 流量入口模式（默认 off = 完全不改系统网络设置）：
+    ///   "off"    —— 只跑内核、提供本地端口（7892 无条件直连 / 7893 无条件代理 / 7891 按规则），
+    ///               不写任何系统代理/PAC/DNS —— 断电、卸载、崩溃都不影响上网；
+    ///   "pac"    —— 白名单 PAC：只有「域名分流」里 target≠直连 的域名才进 127.0.0.1:7891，
+    ///               其余物理直连；代理不可用时客户端自动回退 DIRECT（fail-open）；
+    ///   "system" —— 传统全局系统代理指向 127.0.0.1:7891（「按软件分流」依赖它，慎用）。
+    #[serde(default)]
+    pub entry_mode: String,
 }
 
 impl Default for AppConfig {
@@ -165,11 +173,27 @@ impl Default for AppConfig {
             ssh_password: None,
             ssh_private_key: None,
             confirm_takeover: false,
+            // v0.4.3：默认不改系统网络设置（用户明确要求"分流不用的别搞它"）
+            entry_mode: "off".to_string(),
         }
     }
 }
 
+/// 把任意输入规整为合法入口模式；未知值一律回落到最安全的 "off"。
+pub fn normalize_entry_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pac" | "whitelist" | "whitelist-pac" => "pac",
+        "system" | "global" | "system-proxy" => "system",
+        _ => "off",
+    }
+}
+
 impl AppConfig {
+    /// 规整后的入口模式（"off" / "pac" / "system"）
+    pub fn entry_mode(&self) -> &'static str {
+        normalize_entry_mode(&self.entry_mode)
+    }
+
     /// 当前激活的 SSH 服务器（优先 active_server_id，其次 servers 首项和旧字段）
     pub fn active_server(&self) -> Option<ServerInfo> {
         if let Some(id) = &self.active_server_id {
@@ -388,11 +412,108 @@ fn generate_api_secret() -> String {
     buf.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// 当前时间戳（秒）。不引入 chrono，仅用于备份文件命名与审计留痕。
+fn now_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 写盘前留一份快照，最多保留 5 份。只在"这次写入比盘上更少"时调用，
+/// 避免正常保存把快照轮换光。文件名形如 config.json.bak.<时间戳>。
+fn snapshot_before_write(p: &std::path::Path) {
+    if !p.exists() {
+        return;
+    }
+    let dst = p.with_extension(format!("json.bak.{}", now_ts()));
+    let _ = std::fs::copy(p, &dst);
+
+    if let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|s| s.to_str())) {
+        let prefix = format!("{name}.bak.");
+        let mut list: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|q| {
+                        q.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.starts_with(&prefix))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort();
+        while list.len() > 5 {
+            let old = list.remove(0);
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// 拒绝清空写入时留一行审计，回答"什么时候、从什么变成什么"。
+fn audit_wiped(old: &AppConfig, new: &AppConfig) {
+    use std::io::Write;
+    let log = config_path().with_extension("json.audit.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+    {
+        let _ = writeln!(
+            f,
+            "ts={} 拒绝清空写入 | 旧 nodes={} servers={} subscription={} | 新 nodes={} servers={} subscription={}",
+            now_ts(),
+            old.nodes.len(),
+            old.servers.len(),
+            old.subscription_url.is_some(),
+            new.nodes.len(),
+            new.servers.len(),
+            new.subscription_url.is_some()
+        );
+    }
+}
+
 pub fn save(cfg: &AppConfig) -> Result<(), String> {
     let p = config_path();
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+
+    // ── 主线护栏：这里是全仓唯一的配置落盘出口 ──
+    // 1) 只要这次写入让节点/服务器/应用/规则变少，先留快照，再写；
+    // 2) 若旧配置有节点/服务器/订阅、而新配置三者全空，判定为"整份被清空"，
+    //    直接拒绝并留审计——这正是"配置莫名消失"的唯一入口。
+    //    用户逐个删节点不会命中：那时 servers/domainRules/apps 通常还在。
+    if let Ok(text) = std::fs::read_to_string(&p) {
+        if let Ok(old) = parse_config_str(&text) {
+            let shrink = old.nodes.len() > cfg.nodes.len()
+                || old.servers.len() > cfg.servers.len()
+                || old.apps.len() > cfg.apps.len()
+                || old.domain_rules.len() > cfg.domain_rules.len()
+                || (old.subscription_url.is_some() && cfg.subscription_url.is_none());
+            if shrink {
+                snapshot_before_write(&p);
+            }
+            let had = !old.nodes.is_empty()
+                || !old.servers.is_empty()
+                || old.subscription_url.is_some();
+            let wiped = cfg.nodes.is_empty()
+                && cfg.servers.is_empty()
+                && cfg.subscription_url.is_none();
+            if had && wiped {
+                audit_wiped(&old, cfg);
+                eprintln!("[magic-agent] 拒绝清空写入：旧配置有节点/服务器/订阅，新配置三者全空");
+                return Err(
+                    "拒绝保存：本次写入会把节点/服务器/订阅全部清空（疑似前端回写了空状态）。\
+                     旧配置已快照为 config.json.bak.<时间戳>，可直接拷回。"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     // 原子写：临时文件+rename，防止与 Python(MCP) 并发写时出现半截 JSON
     let tmp = p.with_extension("json.tmp");
     std::fs::write(
@@ -1178,5 +1299,21 @@ trojan://pass-x@198.51.100.2:8443#节点C";
         // 应该用显式配置的 5.6.7.8，不是节点的 1.2.3.4
         assert_eq!(s.host, "5.6.7.8");
         assert_eq!(s.user, "admin");
+    }
+
+    #[test]
+    fn entry_mode_defaults_to_off_and_unknowns_fall_back_safely() {
+        // v0.4.3：默认绝不改系统网络设置
+        assert_eq!(AppConfig::default().entry_mode(), "off");
+        assert_eq!(normalize_entry_mode(""), "off");
+        assert_eq!(normalize_entry_mode("  OFF "), "off");
+        assert_eq!(normalize_entry_mode("bogus"), "off");
+        assert_eq!(normalize_entry_mode("pac"), "pac");
+        assert_eq!(normalize_entry_mode("whitelist"), "pac");
+        assert_eq!(normalize_entry_mode("system"), "system");
+        assert_eq!(normalize_entry_mode("global"), "system");
+        // 旧配置没有 entryMode 字段 → serde default 必须是 off（不能默认成 system）
+        let legacy: AppConfig = serde_json::from_str(r#"{"nodes":[],"apps":[],"autoGlobal":"auto"}"#).unwrap();
+        assert_eq!(legacy.entry_mode(), "off");
     }
 }

@@ -51,40 +51,43 @@ MCP 协议 2025-06-18 引入 `instructions` 能力：客户端会把它注入系
 
 ---
 
-## 3. 工具清单（**28 个**）
+## 3. 工具清单（**31 个**）
 
-> `TOOLS` 数组实际 **28** 个（与 `_TOOL_SCHEMAS` 一一对应）。历史上 README 长期误写"23 个"，2026-09-23 修正为 27；同日 P1-1 新增 `audit_network` 后为 28。
+> `TOOLS` 数组实际 **31** 个（与 `_TOOL_SCHEMAS` 一一对应）。2026-12 对齐后新增 `audit_network`、`restore_network`、`reapply_takeover`、`apply_update`，移除特权安装器（v0.4.1 用户态化）。
 
 | # | 工具 | 参数（required 加粗） | 说明 |
 |---|---|---|---|
-| 1 | `status` | — | 运行状态、选中节点、**真实**系统代理状态（读 `scutil`，非 config 意图）、节点数 |
-| 2 | `start_proxy` | — | 启动 TUN 代理（需管理员授权）；内核已在运行时按 `config.systemProxy` 对齐系统代理 |
-| 3 | `stop_proxy` | — | 停内核**并强制关系统代理**（否则系统代理指向已关的 7891，用户断网） |
+| 1 | `status` | verify（可选） | 运行状态、选中节点、**真实入口状态**（`entry_active()`：PAC 或全局代理开）、`entryMode`、`openLedger`、`drift`、节点数 |
+| 2 | `start_proxy` | — | v0.4.3 按 `entryMode`：`off` 只启动内核+端口（不改系统设置、不记账）；`pac` 记账+白名单 PAC；`system` 记账+全局代理。入口失败自动回滚 |
+| 3 | `stop_proxy` | — | 停内核**并关闭入口**（PAC + 全局代理 + 清脏地址），落盘 userStopped 防看门狗复活 |
 | 4 | `list_nodes` | — | 节点列表（含 `current` 标记） |
-| 5 | `switch_node` | **name** | 切节点：写 config + mihomo `PUT /proxies/PROXY` 秒切，不重启不弹框 |
+| 5 | `switch_node` | **name** | 切节点：写 config + mihomo `PUT /proxies/PROXY` 秒切 |
 | 6 | `list_apps` | — | 软件分流配置（id/mode/confirmed） |
-| 7 | `set_app_mode` | **id**、**mode**（enum proxy/direct）、node | 设某 App 走代理/直连，置 `confirmed=true`，随后热重载规则 |
+| 7 | `set_app_mode` | **id**、**mode**（proxy/direct）、node | 设某 App 走代理/直连，置 `confirmed=true`，随后热重载规则 |
 | 8 | `check_network` | — | 百度直连 + Google 经节点延迟探测 |
-| 9 | `check_update` | — | 只读检查新版本（按 `updateChannel`），安装需用户在设置页操作 |
-| 10 | `list_domain_rules` | — | 域名分流规则列表 |
-| 11 | `add_domain_rule` | **domain**、**target**、reason | target 支持 proxy/direct/**节点名** |
-| 12 | `remove_domain_rule` | **domain** | 删域名规则 |
-| 13 | `fetch_subscription` | **url** | 拉 VLESS 订阅 |
-| 14 | `test_node_delay` | **name** | 单节点延迟 |
-| 15 | `list_free_models` | vendor | 读 `docs/free_models.json`，按厂商分组 |
-| 16 | `list_connections` | limit | 实时连接快照（主机/规则/出口/进程/上下行，按下载排序） |
-| 17 | `node_health` | — | 全部节点延迟 + fallback 组当前实际使用节点 |
-| 18 | `download_proxy` | url | 返回两条路入口地址（+可选建议）**让 AI 自己决定走哪条** |
-| 19 | `doctor` | — | 一键自检（见 §5） |
-| 20 | `install_privileged_helper` | — | 一次性装特权控制器（root 控制脚本 + sudoers 白名单） |
-| 21 | `probe_route` | **url**、timeout、read_bytes | 双路实测：7892 vs 7893 的延迟 + 吞吐对比 + 结论 |
-| 22 | `server_metrics` | — | 远程采集激活服务器 CPU/内存/磁盘/带宽/负载/在线时长 |
-| 23 | `list_servers` | — | 列云服务器，标出激活的一台 |
-| 24 | `select_server` | **id** | 切换激活服务器（`server_metrics`/`ssh_exec` 作用目标随之变） |
-| 25 | `set_system_proxy` | **enabled** | 开关 macOS 系统代理（指向 7891） |
-| 26 | `ssh_exec` | **command**、timeout_secs | 在激活服务器非交互执行命令，返回 (stdout, stderr, exit_code) |
-| 27 | `guide` | — | 返回完整使用手册 |
-| 28 | `audit_network` | — | **网络体检（P1-1）**：只读采集第三方代理进程/端口冲突/死端口残留/路由/DNS/PAC/环境变量代理，返回 summary + degraded；与 Rust `auditor.rs` 同口径，零副作用 |
+| 9 | `check_update` | — | 只读检查新版本（按 `updateChannel`） |
+| 10 | `apply_update` | — | 智能体可控自升级（Blake2b-512 + Ed25519 验签 + URL 白名单） |
+| 11 | `list_domain_rules` | — | 域名分流规则列表 |
+| 12 | `add_domain_rule` | **domain**、**target**、reason | target 支持 proxy/direct/**节点名**；入参校验拒绝 localhost/换行/引号 |
+| 13 | `remove_domain_rule` | **domain** | 删域名规则 |
+| 14 | `fetch_subscription` | **url** | 拉 VLESS/VMess/Trojan 订阅 |
+| 15 | `test_node_delay` | **name** | 单节点延迟 |
+| 16 | `list_free_models` | vendor | 读 `docs/free_models.json`，按厂商分组 |
+| 17 | `list_connections` | limit | 实时连接快照 |
+| 18 | `node_health` | — | 全部节点延迟 + fallback 组当前实际使用节点 |
+| 19 | `download_proxy` | url | 返回两条路入口地址（+可选建议）让 AI 自己决定走哪条 |
+| 20 | `doctor` | — | 一键自检 |
+| 21 | `audit_network` | verify（可选） | 网络体检（只读）：第三方代理/端口/死端口残留/路由/DNS/PAC/env；与 Rust `auditor.rs` 同口径 |
+| 22 | `remove_privileged_helper` | — | 卸载 v0.4.1 前的特权控制器（可选清理） |
+| 23 | `probe_route` | **url**、timeout、read_bytes | 双路实测 7892 vs 7893 |
+| 24 | `server_metrics` | — | 远程采集激活服务器指标 |
+| 25 | `list_servers` | — | 列云服务器，标出激活的一台 |
+| 26 | `select_server` | **id** | 切换激活服务器 |
+| 27 | `set_system_proxy` | **enabled** | 按 `entryMode` 开/关流量入口（off 模式为 no-op 并返回 note） |
+| 28 | `ssh_exec` | **command**、timeout_secs | 非交互执行命令 |
+| 29 | `restore_network` | — | 一键还原：停内核 → 按账本回放 → 关闭 PAC → 结账 |
+| 30 | `reapply_takeover` | — | 漂移归位（内核在跑 + 有未结账本 + entryMode≠off 才允许） |
+| 31 | `guide` | — | 返回完整使用手册 |
 
 ### 3.1 参数加严（`call_tool` 头部）
 
@@ -99,7 +102,7 @@ MCP 协议 2025-06-18 引入 `instructions` 能力：客户端会把它注入系
 - `CONFIG_PATH = ~/Library/Application Support/magic-agent/config.json`（与 Rust `config.rs` 同一文件）。
 - `_snake_to_camel` / `_normalize_keys`：把配置里的 snake_case 键规范成 camelCase，兼容旧版本写入的键名。
 - `read_config` / `write_config`：读写 JSON；损坏时（key 不存在）返回 `{'error': ...}` 供上层透出。
-- **状态真实性**：`status` 的 `systemProxy` 字段读 `scutil --proxy` 实际值，**不读 config 意图**——否则 App 重启后 config 仍 true 但代理实际关了，会误导 AI。
+- **状态真实性**：`status` 的 `systemProxy` 字段 = `entry_active()`（PAC 或全局代理开），`entryMode` 报告当前入口模式，**不读 config 意图**——否则 App 重启后 config 仍 true 但代理实际关了，会误导 AI。
 
 ### 4.2 内核管理（与 Rust 端逻辑一致）
 
@@ -108,7 +111,7 @@ MCP 协议 2025-06-18 引入 `instructions` 能力：客户端会把它注入系
 - `generate_config(cfg)`：Python 侧的规则生成逻辑（对应 Rust `mihomo.rs::build_conf`）——这是 parity 校验的对象。listeners 段与 Rust 侧同步钉死 `listen: 127.0.0.1`（2026-09-23 安全修复；重构计划 P2-1 将把本函数退役为"调 App API"的瘦客户端，消灭双引擎漂移面）。
 - `hot_reload_rules` / `_rule_reload_result`：走 mihomo PATCH `/configs` 热更新，不弹框。
 - `ensure_runtime_bin` / `start_mihomo` / `stop_mihomo` / `mihomo_running`。
-- 特权控制器：`CTL_PATH = /usr/local/lib/magic-agent/mihomo-ctl.sh`，`install_privileged_helper()` 安装 root 控制脚本 + sudoers 白名单（`SUDOERS_LINE`），装后启停/重载零弹窗。与 `scripts/mihomo-ctl.sh` 对应。
+- **入口模式（v0.4.3）**：`normalize_entry_mode/entry_mode_of/entry_active`、`apply_entry_mode/apply_pac/clear_pac_only/disable_entry`；PAC 白名单只来自域名规则（`proxy_domains_from_config_py`），本地 PAC 服务 `ensure_pac_server` 只绑 `127.0.0.1`（端口 18090 起）；`entryMode` 默认 `off`。特权控制器已废弃（v0.4.1 用户态化）。
 
 ### 4.3 规则与安全
 
@@ -179,7 +182,7 @@ MCP 协议 2025-06-18 引入 `instructions` 能力：客户端会把它注入系
 | 约束 | 原因 |
 |---|---|
 | **规则生成必须与 Rust 逐行一致** | 历史漂移过一次（域名/进程规则顺序颠倒）。改 `generate_config` 后必须跑 `scripts/check_parity.py` |
-| **启动/停止的副作用一致** | Rust 与 Python 都遵守：`start` 按 `config.systemProxy` 决定是否开系统代理；`stop` 必须关系统代理 |
+| **启动/停止的副作用一致** | Rust 与 Python 都遵守：`start` 按 `entryMode` 决定入口（off 不动系统 / pac 白名单 / system 全局）；`stop` 必须关闭入口（PAC+全局代理） |
 | **状态查询报真实状态** | MCP `status` 与 Rust `get_status` 都读 `scutil`，不读 config 意图 |
 | **进程匹配用精确路径** | 两侧都只匹配 `magic-agent/runtime/bin/mihomo`，避免误杀第三方内核 |
 | **config 键名 camelCase** | 两侧都有 snake→camel 规范化，防止旧数据 break |

@@ -1,7 +1,7 @@
 # 05 · 脚本与工具链
 
 > 对应源码：`scripts/`（约 800 行）、`tests/`
-> **定位**：构建、发版、图标、特权控制器、MCP 守护、一致性校验的自动化工具链。脚本层不参与运行时业务，但 **发版流程是项目宪法级铁律**（见 `CONTRACT.md`）。
+> **定位**：构建、发版、图标、MCP 守护、一致性校验的自动化工具链。（`mihomo-ctl.sh` 属 v0.4.1 前遗留，已不再被调用）脚本层不参与运行时业务，但 **发版流程是项目宪法级铁律**（见 `CONTRACT.md`）。
 
 ---
 
@@ -12,7 +12,7 @@ scripts/
 ├── release.sh                    ★ 发版唯一入口（构建+签名+生成双通道 feed+可选发布）
 ├── make-icons.sh                 ★ 图标唯一入口（从母版生成全平台资源）
 ├── icon_build.py                 图标平台规范化后处理（macOS 圆角/iOS 去 alpha/Android 安全区）
-├── mihomo-ctl.sh                 root 内核控制器（install_privileged_helper 装到 /usr/local/lib）
+├── mihomo-ctl.sh                 [遗留] 旧 root 内核控制器（v0.4.1 起不再调用）
 ├── magic-agent-mcp.sh            MCP HTTP 桥接守护脚本（start/stop/status/restart）
 ├── com.magic-agent.mcp.plist     launchd 配置（登录时启动 MCP HTTP 桥接）
 ├── check_parity.py               ★ 双规则引擎一致性校验（Rust vs Python）
@@ -88,7 +88,7 @@ scripts/
 
 ---
 
-## 4. `mihomo-ctl.sh` —— root 内核控制器
+## 4. `mihomo-ctl.sh` —— [遗留] root 内核控制器（v0.4.1 起废弃）
 
 安装到 `/usr/local/lib/magic-agent/`（root 所有），经 `/etc/sudoers.d/` 白名单免密调用，实现**零弹窗**启停。对应 MCP 的 `install_privileged_helper` 工具。
 

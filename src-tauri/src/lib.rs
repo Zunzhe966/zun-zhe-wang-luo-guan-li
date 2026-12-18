@@ -50,6 +50,8 @@ pub struct AppStatus {
     /// P1-4 未结接管账本是否存在（= 接管生效中）。与 MCP status 的 openLedger
     /// 同口径（CONTRACT 双入口一致性），前端据此决定「一键还原」按钮可见性。
     pub open_ledger: bool,
+    /// v0.4.3 当前流量入口模式（off / pac / system），前端据此展示入口卡片与开关
+    pub entry_mode: String,
 }
 
 /// P1-4 漂移通知：services = 读回不达标（不再指向 127.0.0.1:接管端口）的服务清单。
@@ -221,6 +223,15 @@ fn apply_pac_mode(
     caller: &str,
 ) -> Result<system_proxy::PacApplyResult, String> {
     let domains = pac::proxy_domains_from_config(cfg);
+    if domains.is_empty() {
+        // v0.4.3：白名单为空时报错，而不是下发一条"全 DIRECT"的 PAC 假装在分流。
+        // 同时这也是旧默认名单被移除后的正确兜底口径。
+        return Err(
+            "PAC 白名单为空：请先在「域名分流」里添加 target=代理 的域名规则；\
+             若不希望改系统设置，把入口模式设为「不改系统设置（仅端口）」即可。"
+                .to_string(),
+        );
+    }
     let body = pac::build_pac(port, &domains);
     let url = pac::ensure_running(body)?;
     let r = system_proxy::apply_pac(&url)?;
@@ -237,6 +248,41 @@ fn apply_pac_mode(
         );
     }
     Ok(r)
+}
+
+/// 按 `config.entry_mode` 下发流量入口（v0.4.3 的统一入口）。
+///
+/// | 模式 | 行为 | 系统设置被改动吗 |
+/// |---|---|---|
+/// | `off`（默认） | 确保无代理/PAC 残留，内核只提供本地端口 7892/7893/7891 | **否** |
+/// | `pac` | 白名单 PAC：只有域名规则里 target≠direct 的域名进 7891，失败自动回退直连 | 是（只写 PAC） |
+/// | `system` | 全局系统 HTTP/HTTPS/SOCKS 代理指向 127.0.0.1:port（按软件分流依赖它） | 是 |
+///
+/// 三种模式互斥：切到 system 前先清 PAC，切到 pac 前 apply_pac 会清掉全局代理，
+/// 避免"两套入口同时生效"（旧版 PAC 与全局代理双开时，浏览器行为取决于实现，无法预测）。
+fn apply_entry(
+    cfg: &AppConfig,
+    port: u16,
+    caller: &str,
+) -> Result<system_proxy::SystemProxyStatus, String> {
+    match config::normalize_entry_mode(&cfg.entry_mode) {
+        "pac" => apply_pac_mode(cfg, port, caller).map(|r| r.to_status()),
+        "system" => {
+            let _ = system_proxy::clear_pac();
+            let st = system_proxy::set_system_proxy(true, port)?;
+            log_proxy_set_result(caller, &st);
+            Ok(st)
+        }
+        _ => {
+            // 默认 off：只保证系统里没有我们留下的代理/PAC，不建立任何全局入口。
+            disable_all_proxy(caller);
+            Ok(system_proxy::SystemProxyStatus {
+                enabled: false,
+                all_ok: true,
+                ..Default::default()
+            })
+        }
+    }
 }
 
 /// 唯一收尾入口：关 PAC + 关三条全局代理 + 清脏地址（`Server: off` 那类）。
@@ -523,29 +569,36 @@ fn startup_self_check(state: &Arc<Mutex<AppState>>) {
         return; // 内核活着（自动启动马上会接管），不是残留场景
     }
     let sys = system_proxy::status();
-    if !sys.enabled {
-        return; // 系统代理本来就没开
+    let pac_on = system_proxy::pac_enabled_globally();
+    if !sys.enabled && !pac_on {
+        return; // 系统里没有任何代理入口
     }
-    let ours = [
-        mihomo.port,
-        crate::mihomo::PROXY_PORT,
-        crate::mihomo::DIRECT_PORT,
-    ];
-    if !ours.contains(&sys.http_port) && !ours.contains(&sys.socks_port) {
-        // 指向的是别人的端口——那是第三方代理的状态，不归本自检管
-        // （cleanup_foreign_proxies 会按既有策略处理），绝不能误关他人配置。
-        return;
+    if !pac_on {
+        let ours = [
+            mihomo.port,
+            crate::mihomo::PROXY_PORT,
+            crate::mihomo::DIRECT_PORT,
+        ];
+        if !ours.contains(&sys.http_port) && !ours.contains(&sys.socks_port) {
+            // 指向的是别人的端口——那是第三方代理的状态，不归本自检管
+            // （cleanup_foreign_proxies 会按既有策略处理），绝不能误关他人配置。
+            return;
+        }
     }
     eprintln!(
-        "[self-check] 检测到系统代理指向本程序死端口（http={} socks={}）但内核未运行，自动关闭以恢复直连",
+        "[self-check] 检测到残留入口（pac={pac_on} http={} socks={}）但内核未运行，自动关闭以恢复直连",
         sys.http_port, sys.socks_port
     );
     let errs = system_proxy::disable_everything();
     pac::stop();
-    let notice = format!(
-        "检测到上次异常退出残留的代理设置（指向已停止的端口 {}），已自动关闭恢复直连。",
-        if sys.http_port != 0 { sys.http_port } else { sys.socks_port }
-    );
+    let notice = if pac_on {
+        "检测到上次异常退出残留的 PAC 设置（内核已停止），已自动关闭恢复直连。".to_string()
+    } else {
+        format!(
+            "检测到上次异常退出残留的代理设置（指向已停止的端口 {}），已自动关闭恢复直连。",
+            if sys.http_port != 0 { sys.http_port } else { sys.socks_port }
+        )
+    };
     *heal_slot.lock().unwrap() = Some(if errs.is_empty() {
         notice
     } else {
@@ -646,7 +699,7 @@ async fn get_status(
     // system_proxy::status() 会 fork 子进程跑 scutil。被前端每 5 秒轮询，
     // 任一环节慢（端口被防火墙 DROP / 子进程调度）都会让 UI 卡顿。
     // 改 async + spawn_blocking，探测挪到线程池。
-    let (mihomo_state, apps_count, nodes_count, heal, drift) = {
+    let (mihomo_state, apps_count, nodes_count, heal, drift, entry_mode) = {
         let g = state.lock().unwrap();
         let mihomo = g.mihomo.clone();
         let apps_count = g.apps_cache.lock().unwrap().len();
@@ -655,18 +708,20 @@ async fn get_status(
         let heal = g.self_heal_notice.lock().unwrap().take();
         // P1-4 漂移：读出但【不清空】——黄条要持续显示直到用户处置
         let drift = g.drift.lock().unwrap().clone();
-        (mihomo, apps_count, nodes_count, heal, drift)
+        let entry_mode = g.config.entry_mode().to_string();
+        (mihomo, apps_count, nodes_count, heal, drift, entry_mode)
     };
     // SshManager 内部全 Arc，直接 clone（clone 与 State 生命周期解耦）
     let ssh: crate::ssh::SshManager = ssh.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let m = mihomo_state.status();
-        let sys = system_proxy::status();
         AppStatus {
             proxy_running: m.running,
             proxy_pid: m.pid,
             proxy_port: m.port,
-            system_proxy: sys.enabled,
+            // v0.4.3：entry_active = PAC 或全局代理任一开着。旧代码只看 HTTPEnable/SOCKSEnable，
+            // PAC 模式下永远报 false → 界面显示"未接管"、启动时重复下发 PAC。
+            system_proxy: system_proxy::entry_active(),
             apps_count,
             nodes_count,
             ssh: ssh.status(),
@@ -675,6 +730,7 @@ async fn get_status(
             // P1-4：接管是否生效中（读账本，与 MCP status.openLedger 同口径）。
             // 账本是个位 KB 的小文件，5 秒轮询一次可接受。
             open_ledger: ledger::LedgerFile::default().open_session().is_some(),
+            entry_mode,
         }
     })
     .await
@@ -860,12 +916,13 @@ async fn save_config(
     config: AppConfig,
 ) -> Result<AppConfig, String> {
     // 同步命令会卡主线程：热更新要调 mihomo API（秒级）。改 async + spawn_blocking。
-    let (api_secret, running, apps_cache) = {
+    let (api_secret, running, apps_cache, old_entry_mode) = {
         let g = state.lock().unwrap();
         let secret = g.config.api_secret.clone();
         let running = g.mihomo.status().running;
         let cache = g.apps_cache.lock().unwrap().clone();
-        (secret, running, cache)
+        let old_entry = g.config.entry_mode().to_string();
+        (secret, running, cache, old_entry)
     };
     let mut config = config;
     // 前端拿不到 apiSecret（get_config 已置空），这里必须保留后端持有的原 secret，
@@ -910,6 +967,38 @@ async fn save_config(
     if let Some(e) = reload_err {
         // 热更新失败不阻塞保存，但要把错误返回给前端提示
         return Err(format!("配置已保存，但规则热更新失败：{}", e));
+    }
+    // v0.4.3：入口模式切换后立即生效（内核在跑时）。off→关入口；pac/system→按新模式下发。
+    // old_entry_mode 是本函数开头从 state 读到的旧值；config 是刚保存的新配置。
+    if config.entry_mode() != old_entry_mode.as_str() {
+        let cfg_for_entry = config.clone();
+        let switched = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            if cfg_for_entry.entry_mode() == "off" {
+                disable_all_proxy("entry_mode=off");
+                return Ok(());
+            }
+            let dns = crate::dns_guard::check();
+            if !dns.ok {
+                return Err(format!(
+                    "入口模式已保存，但 DNS 异常，未下发入口：{}",
+                    dns.note
+                ));
+            }
+            let r = apply_entry(&cfg_for_entry, MihomoManager::new().port, "entry_mode")?;
+            if r.all_ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "入口下发未全部达标：{}",
+                    if r.mismatched.is_empty() { "见日志".to_string() } else { r.mismatched.join("、") }
+                ))
+            }
+        })
+        .await
+        .map_err(|e| format!("切换入口线程异常: {e}"))?;
+        if let Err(msg) = switched {
+            return Err(format!("配置已保存，但{}", msg));
+        }
     }
     // 返回给前端的 config 同样不能带 secret
     config.api_secret = None;
@@ -1032,22 +1121,31 @@ async fn start_proxy(
         let cache = g.apps_cache.lock().unwrap().clone();
         (cfg, running, cache)
     };
+    let mode_owned = cfg.entry_mode().to_string();
     if already_running {
         // P1-A 接管必开入口：内核在跑（App 重启/看门狗重启）时，流量入口（系统代理）
         // 必须开着。TUN 不承载流量（auto-route=false 红线冻结），系统代理是引擎唯一
         // 流量入口——入口关着 = 内核空转，正是"点了启动却看不到真实连接"的根因。
         let m = MihomoManager::new();
-        // P0-1：不吞失败——逐服务对账结果如实记日志。v0.4.2：改为 PAC 白名单下发。
-        if let Err(e) = apply_pac_mode(&cfg, m.port, "start(已运行)") {
-            eprintln!("[start_proxy] PAC 下发失败: {e}");
+        // v0.4.3：off 模式绝不碰系统设置；pac/system 模式才需要下放入口。
+        if cfg.entry_mode() != "off" {
+            let dns = crate::dns_guard::check();
+            if dns.ok {
+                if let Err(e) = apply_entry(&cfg, m.port, "start(已运行)") {
+                    eprintln!("[start_proxy] 入口下发失败: {e}");
+                }
+            } else {
+                eprintln!("[start_proxy] WARN DNS 异常，跳过补开入口：{}", dns.note);
+            }
         }
         let status = m.status();
         // 意图对齐落盘：接管生效即入口在开，纠正历史 false 意图（与漂移巡检口径一致）；
         // 同时清 P2-1 双引擎停用仲裁标记（MCP 侧可能曾置 userStopped=true）
+        let want_sp = mode_owned != "off";
         let need_persist = {
             let mut g = state.lock().unwrap();
-            if !g.config.system_proxy {
-                g.config.system_proxy = true;
+            if g.config.system_proxy != want_sp {
+                g.config.system_proxy = want_sp;
                 true
             } else { false }
         };
@@ -1079,28 +1177,34 @@ async fn start_proxy(
         if cfg.nodes.is_empty() {
             return Err("尚未添加任何代理节点，请先到「云服务器」页添加节点或拉取订阅".to_string());
         }
+        // ── v0.4.3：DNS 闸门只在会改系统入口（pac/system）时生效 ──
+        // off 模式只启动内核，不碰系统设置；DNS 坏了也无需中止（DNS 体检卡仍会提示）。
+        let dns_fence = cfg.entry_mode() != "off";
         // ── v0.4.2 DNS 闸门（015 事故整改）──
         // 事故现场：Wi-Fi 的 DNS 被钉死在一个不应答的地址上，系统"已连接"但
         // 所有域名都解析不出来。此时若继续接管，会把一层故障叠成两层
         // （DNS 坏 + 代理指死端口），用户看到的就是"整机没网"。
         // 立场：DNS 不健康时**拒绝接管**，并如实说明原因与修复入口。
-        let dns = crate::dns_guard::check();
-        if !dns.ok {
-            return Err(format!(
-                "接管已中止：{}。请先在总览页点「修复 DNS」（把手工写死的 DNS 改回 DHCP 自动获取），或手动检查 系统设置 → 网络 → DNS。",
-                dns.note
-            ));
+        if dns_fence {
+            let dns = crate::dns_guard::check();
+            if !dns.ok {
+                return Err(format!(
+                    "接管已中止：{}。请先在总览页点「修复 DNS」（把手工写死的 DNS 改回 DHCP 自动获取），或手动检查 系统设置 → 网络 → DNS。",
+                    dns.note
+                ));
+            }
+            eprintln!(
+                "[start_proxy] DNS 体检通过（{}）；手工钉死的服务: {}",
+                dns.servers.join("、"),
+                if dns.manual_services.is_empty() { "无".to_string() } else { dns.manual_services.join("、") }
+            );
         }
-        eprintln!(
-            "[start_proxy] DNS 体检通过（{}）；手工钉死的服务: {}",
-            dns.servers.join("、"),
-            if dns.manual_services.is_empty() { "无".to_string() } else { dns.manual_services.join("、") }
-        );
 
-        // 用户点「启动代理」= 显式接管：先记账（快照逐服务原值）再清理第三方代理
-        // （杀 FlClash/Clash 等 + 关系统代理），让系统回到「未设代理」的干净状态，
-        // 再启动本程序的代理。
-        takeover_cleanup("start_proxy");
+        // v0.4.3：off 模式（默认）不做"接管"——不杀第三方、不清系统代理、不记账；
+        // 只有 pac/system 模式才走接管（先记账 → 清理 → 再下发入口）。
+        if cfg.entry_mode() != "off" {
+            takeover_cleanup("start_proxy");
+        }
         // 复用 App 扫描缓存，避免启动时全盘扫描
         let app_rules = effective_app_rules_with(&cfg, Some(&apps_cache));
         let mihomo = MihomoManager::new();
@@ -1121,19 +1225,24 @@ async fn start_proxy(
         // 不达标 = 半套秩序（部分网络走代理部分裸奔），这正是"报假账"要消灭的
         // 状态——宁可不启：停内核 + 按账本回放系统代理原值 + 结账，并向用户报错。
         // 已知不可逆项如实声明：cleanup 杀掉的第三方进程不会自动复活。
-        let verify = match apply_pac_mode(&cfg, mihomo.port, "start") {
+        let verify = if cfg.entry_mode() == "off" {
+            // off 模式没有入口要下发；内核起来即成功
+            None
+        } else {
+            match apply_entry(&cfg, mihomo.port, "start") {
             Ok(r) => {
                 if r.all_ok {
                     None
                 } else {
                     Some(format!(
-                        "PAC 下发未全部达标：{} 等 {} 个服务",
+                        "流量入口未全部达标：{} 等 {} 个服务",
                         if r.mismatched.is_empty() { "原因见对账明细".to_string() } else { r.mismatched.join("、") },
                         r.mismatched.len().max(1)
                     ))
                 }
             }
-            Err(e) => Some(format!("PAC 下发失败：{e}")),
+            Err(e) => Some(format!("流量入口下发失败：{e}")),
+            }
         };
         {
             if let Some(why) = verify {
@@ -1173,10 +1282,11 @@ async fn start_proxy(
     }
     // P1-A：接管入口已开并对账达标 → 意图对齐落盘（纠正历史 false，
     // 与漂移巡检"接管生效中入口必须开"口径一致；失败不回滚，仅告警）
+    let want_system_proxy = mode_owned != "off";
     let need_persist = {
         let mut g = state.lock().unwrap();
-        if !g.config.system_proxy {
-            g.config.system_proxy = true;
+        if g.config.system_proxy != want_system_proxy {
+            g.config.system_proxy = want_system_proxy;
             true
         } else {
             false
@@ -1362,10 +1472,9 @@ async fn reapply_takeover(state: tauri::State<'_, Arc<Mutex<AppState>>>) -> Resu
         (g.mihomo.port, g.drift.clone(), g.drift_ack.clone())
     };
     let cfg_now = state.lock().unwrap().config.clone();
-    let pacres = tauri::async_runtime::spawn_blocking(move || apply_pac_mode(&cfg_now, port, "reapply"))
+    let status = tauri::async_runtime::spawn_blocking(move || apply_entry(&cfg_now, port, "reapply"))
         .await
         .map_err(|e| format!("reapply_takeover 线程异常: {e}"))??;
-    let status = pacres.to_status();
     if status.all_ok {
         *drift_slot.lock().unwrap() = None;
         drift_ack.store(false, Ordering::Relaxed);
@@ -1396,7 +1505,7 @@ async fn set_system_proxy(
     // 关 = 统一收尾（关 PAC + 关全局代理 + 清脏地址）。
     let status = tauri::async_runtime::spawn_blocking(move || -> Result<system_proxy::SystemProxyStatus, String> {
         if enabled {
-            Ok(apply_pac_mode(&cfg_now, port, "set_system_proxy")?.to_status())
+            apply_entry(&cfg_now, port, "set_system_proxy")
         } else {
             disable_all_proxy("set_system_proxy");
             Ok(system_proxy::SystemProxyStatus {
@@ -1861,8 +1970,8 @@ pub fn start_proxy_standalone() -> Result<MihomoStatus, String> {
     let status = mihomo.start(&cfg, &[], &app_rules)?;
     // P1-A：接管必开入口（与 start_proxy 同语义）——TUN 不承载流量，
     // 系统代理是引擎唯一流量入口，不设入口的内核 = 空转摆设。
-    if let Err(e) = apply_pac_mode(&cfg, mihomo.port, "standalone") {
-        eprintln!("[standalone] PAC 下发失败: {e}");
+    if let Err(e) = apply_entry(&cfg, mihomo.port, "standalone") {
+        eprintln!("[standalone] 入口下发失败: {e}");
     }
     Ok(status)
 }
@@ -1927,7 +2036,10 @@ pub fn dns_check_json() -> String {
 pub fn proxy_status_text() -> String {
     let pac_on = system_proxy::pac_enabled_globally();
     let legacy = system_proxy::status();
+    let cfg = config::load();
     let mut out = vec![
+        format!("入口模式: {}", cfg.entry_mode()),
+        format!("入口生效: {}", system_proxy::entry_active()),
         format!("PAC 启用: {pac_on}"),
         format!("全局代理启用: {}", legacy.enabled),
         format!("HTTP 端口: {} / SOCKS 端口: {}", legacy.http_port, legacy.socks_port),
@@ -2159,13 +2271,13 @@ pub fn run() {
                             let g = watchdog_state.lock().unwrap_or_else(|e| e.into_inner());
                             g.config.clone()
                         };
-                        match apply_pac_mode(&cfg_now, port, "watchdog 重启联动") {
+                        match apply_entry(&cfg_now, port, "watchdog 重启联动") {
                             Ok(r) => {
                                 if !r.all_ok {
-                                    eprintln!("[watchdog] 重启后 PAC 未全部达标，漂移巡检将接力提示");
+                                    eprintln!("[watchdog] 重启后流量入口未全部达标，漂移巡检将接力提示");
                                 }
                             }
-                            Err(e) => eprintln!("[watchdog] WARN 重启后 PAC 下发失败: {e}"),
+                            Err(e) => eprintln!("[watchdog] WARN 重启后入口下发失败: {e}"),
                         }
                     }
                 }
@@ -2234,6 +2346,11 @@ pub fn run() {
     // 放在后台线程执行，避免阻塞窗口显示（清理含 1.5 秒等待）。
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(800));
+        // v0.4.3：默认入口模式 off = 不改系统设置、不杀第三方代理。
+        // 只有用户显式选择 pac/system 接管模式，启动时才允许清理混乱源。
+        if config::normalize_entry_mode(&config::load().entry_mode) == "off" {
+            return;
+        }
         let cleaned = cleanup_foreign_proxies();
         if !cleaned.is_empty() {
             eprintln!("[startup] 已清理第三方代理: {}", cleaned.join("、"));
