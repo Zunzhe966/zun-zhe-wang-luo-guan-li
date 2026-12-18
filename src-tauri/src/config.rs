@@ -438,11 +438,58 @@ fn audit_wiped(old: &AppConfig, new: &AppConfig) {
     }
 }
 
+/// 跨进程配置写锁：Rust（App）与 Python（MCP）共写同一个 config.json，
+/// 用 `config.json.lock` 上的 flock 把「读旧值 → 比较 → 写新值」串行化。
+/// 锁在内核里随进程退出自动释放，不会留下死锁文件。
+struct ConfigWriteLock {
+    file: std::fs::File,
+}
+
+impl ConfigWriteLock {
+    fn acquire(p: &std::path::Path) -> Result<Self, String> {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = p.with_extension("json.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("无法创建配置写锁 {}: {e}", lock_path.display()))?;
+        let fd = file.as_raw_fd();
+        let start = std::time::Instant::now();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(format!("获取配置写锁失败: {err}"));
+            }
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                return Err("配置文件正被其他程序写入（等待 10 秒仍未获取到锁），请稍后再试".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+}
+
+impl Drop for ConfigWriteLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 pub fn save(cfg: &AppConfig) -> Result<(), String> {
     let p = config_path();
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+
+    let _lock = ConfigWriteLock::acquire(&p)?;
 
     // ── 主线护栏：这里是全仓唯一的配置落盘出口 ──
     // 1) 只要这次写入让节点/服务器/应用/规则变少，先留快照，再写；

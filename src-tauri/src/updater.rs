@@ -178,6 +178,10 @@ pub async fn check_channel_update(app: AppHandle) -> Result<UpdateCheckResult, S
 
     let current_version = app.package_info().version.to_string();
 
+    // 检查更新也走内核代理（内核在跑时）：国内直连 GitHub 可能超时。
+    // 未运行时 guard 为 None，请求走默认路径。
+    let _proxy_guard = scope_update_proxy_env(state.inner());
+
     match updater.check().await {
         Ok(Some(update)) => Ok(UpdateCheckResult {
             current_version,

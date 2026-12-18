@@ -40,6 +40,7 @@ python3 mcp/server.py --http 19092
 
 ## 安全
 
-- HTTP 桥 `/extension` 需要 Bearer token，且拒绝跨站 Origin；`/health` 与无 Origin 的原生客户端兼容。
-- token 存放在 `~/Library/Application Support/magic-agent/http-bridge.token`（0600）。
+- HTTP 桥 `/extension`、`/rpc` 一律需要 Bearer token（`Authorization: Bearer <token>`）；跨站 Origin 403；仅 `/health` 只读免鉴权。
+- token 存放在 `~/Library/Application Support/magic-agent/http-bridge.token`（0600）；请求头 `Authorization: Bearer <token>`。
+- `check_update` 读已安装 App 的版本号；GitHub 通道先直连，失败且内核在跑时走节点代理。
 - 本 server 不修改系统网络设置，一切系统级动作都由主程序 `--cli` 完成。

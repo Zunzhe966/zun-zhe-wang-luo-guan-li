@@ -38,6 +38,7 @@
 import { ref, onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from './toast.js';
+import { checkUpdate as checkAppUpdate } from './updater.js';
 
 import Dashboard from './components/Dashboard.vue';
 import AppsView from './components/AppsView.vue';
@@ -245,6 +246,10 @@ onMounted(async () => {
 
   // App 扫描放后台异步跑，不阻塞首屏
   refreshApps();
+  // v0.5.1：启动时静默检查更新（有新版本才弹一次确认；用户点"否"会跳过该版本，不再打扰）
+  setTimeout(() => {
+    checkAppUpdate({ manual: false }).catch((e) => console.error('auto update check failed', e));
+  }, 3000);
   // 定时器只做轻量状态轮询；只有停留在软件分流页时才刷新 App 运行状态
   let tick = 0;
   timer = setInterval(() => {

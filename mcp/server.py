@@ -11,6 +11,8 @@
   switch_node   切换当前节点
   check_network 测试国内外网站连通性
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -265,34 +267,60 @@ def read_config():
         return {'error': str(e)}
 
 
-def write_config(cfg):
-    # 主线护栏（与 Rust config::save 同口径）：禁止把"有节点/服务器/订阅"的配置整份清成空。
-    # 命中即先留快照再拒绝，避免智能体侧一次误写把用户节点抹掉。
-    try:
-        with open(CONFIG_PATH) as f:
-            old = _normalize_keys(json.load(f))
-        had = bool(old.get('nodes')) or bool(old.get('servers')) or bool(old.get('subscriptionUrl'))
-        wiped = (not cfg.get('nodes')) and (not cfg.get('servers')) and (not cfg.get('subscriptionUrl'))
-        if had and wiped:
-            bak = f'{CONFIG_PATH}.bak.{int(time.time())}'
-            shutil.copy2(CONFIG_PATH, bak)
-            with open(f'{CONFIG_PATH}.audit.log', 'a') as f:
-                f.write(f'ts={int(time.time())} 拒绝清空写入(MCP) | 旧 nodes={len(old.get("nodes") or [])} '
-                        f'subscription={bool(old.get("subscriptionUrl"))}\n')
-            raise RuntimeError(f'拒绝清空写入：旧配置有节点/订阅，本次写入把它们全清空了；'
-                               f'旧配置已快照为 {bak}')
-    except FileNotFoundError:
-        pass
+def _config_write_lock(timeout=10):
+    """跨进程配置写锁：与 Rust config.rs 的 ConfigWriteLock 用同一个 flock 文件。
+    两边同时保存时串行化，避免「读-改-写」互相覆盖。"""
+    lock_path = CONFIG_PATH + '.lock'
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    f = open(lock_path, 'a+')
+    end = time.time() + timeout
+    while True:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except (BlockingIOError, OSError):
+            if time.time() > end:
+                f.close()
+                raise RuntimeError('配置文件正被其他程序写入（等待超时），请稍后重试')
+            time.sleep(0.03)
+    return f
 
-    # 原子写：临时文件+rename，防止与 Rust(App) 并发写时出现半截 JSON
-    tmp = CONFIG_PATH + '.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CONFIG_PATH)
+
+def write_config(cfg, lock_timeout=10):
+    lockf = _config_write_lock(lock_timeout)
     try:
-        os.chmod(CONFIG_PATH, 0o600)
-    except OSError:
-        pass
+        # 主线护栏（与 Rust config::save 同口径）：禁止把"有节点/服务器/订阅"的配置整份清成空。
+        # 命中即先留快照再拒绝，避免智能体侧一次误写把用户节点抹掉。
+        try:
+            with open(CONFIG_PATH) as f:
+                old = _normalize_keys(json.load(f))
+            had = bool(old.get('nodes')) or bool(old.get('servers')) or bool(old.get('subscriptionUrl'))
+            wiped = (not cfg.get('nodes')) and (not cfg.get('servers')) and (not cfg.get('subscriptionUrl'))
+            if had and wiped:
+                bak = f'{CONFIG_PATH}.bak.{int(time.time())}'
+                shutil.copy2(CONFIG_PATH, bak)
+                with open(f'{CONFIG_PATH}.audit.log', 'a') as f:
+                    f.write(f'ts={int(time.time())} 拒绝清空写入(MCP) | 旧 nodes={len(old.get("nodes") or [])} '
+                            f'subscription={bool(old.get("subscriptionUrl"))}\n')
+                raise RuntimeError(f'拒绝清空写入：旧配置有节点/订阅，本次写入把它们全清空了；'
+                                   f'旧配置已快照为 {bak}')
+        except FileNotFoundError:
+            pass
+
+        # 原子写：临时文件+rename，防止与 Rust(App) 并发写时出现半截 JSON
+        tmp = CONFIG_PATH + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+        try:
+            os.chmod(CONFIG_PATH, 0o600)
+        except OSError:
+            pass
+    finally:
+        try:
+            fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
+        finally:
+            lockf.close()
 
 
 def _yaml_quote(s):
@@ -1131,10 +1159,81 @@ def doctor():
     return {'ok': not problems, 'checks': checks, 'problems': problems}
 
 
+_APP_BUNDLES = [
+    '/Applications/尊者网络管理.app',
+    '/Applications/尊者魔法代理.app',
+    '/Applications/魔法代理.app',
+]
+
+
+def installed_app_version():
+    """已安装 App 的版本号（/Applications 里的 Info.plist），用于更新判断。
+    旧实现读源码 tauri.conf.json —— 当源码版本领先于已装 App 时会误报"已是最新"。
+    找不到已安装 App（开发环境）才退回源码版本。"""
+    import plistlib
+    for bundle in _APP_BUNDLES:
+        plist = os.path.join(bundle, 'Contents', 'Info.plist')
+        try:
+            with open(plist, 'rb') as f:
+                v = plistlib.load(f).get('CFBundleShortVersionString')
+            if v:
+                return str(v).strip()
+        except Exception:
+            continue
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(root, 'src-tauri', 'tauri.conf.json')) as f:
+            return str(json.load(f)['version']).strip()
+    except Exception:
+        return ''
+
+
+def _update_openers():
+    """更新下载用的 opener 顺序：先直连；直连失败且内核在跑时再走节点代理 7893。"""
+    out = [('direct', _OPENER)]
+    try:
+        if mihomo_running():
+            ph = urllib.request.ProxyHandler(
+                {'http': f'http://127.0.0.1:{PROXY_PORT}', 'https': f'http://127.0.0.1:{PROXY_PORT}'})
+            out.append(('proxy', urllib.request.build_opener(ph)))
+    except Exception:
+        pass
+    return out
+
+
+def _fetch_update_json(url, channel, timeout=20):
+    """拉 latest.json：local 只走本机直连；github 先直连、失败再走代理。"""
+    openers = [('direct', _OPENER)] if channel == 'local' else _update_openers()
+    last = None
+    for label, op in openers:
+        try:
+            with op.open(url, timeout=timeout) as r:
+                return json.loads(r.read()), ''
+        except Exception as e:
+            last = f'{label}: {e}'
+    return None, last or 'unknown'
+
+
+def _download_update_pkg(url, dest, channel, timeout=180):
+    """下载更新包，直连失败且内核在跑时自动走代理重试。"""
+    openers = [('direct', _OPENER)] if channel == 'local' else _update_openers()
+    last = None
+    for label, op in openers:
+        try:
+            with op.open(url, timeout=timeout) as r, open(dest, 'wb') as f:
+                shutil.copyfileobj(r, f)
+            if os.path.getsize(dest) > 0:
+                return ''
+            last = f'{label}: 空文件'
+        except Exception as e:
+            last = f'{label}: {e}'
+    return last or 'unknown'
+
+
 def check_update(args):
     """检查更新（只读，不下载）。按 config.updateChannel 选端点拉 latest.json，
-    与编译进 App 的版本号（src-tauri/tauri.conf.json）比较。
-    github 通道经节点代理端口访问（GitHub 直连不通）；local 通道直连本机 7878。"""
+    与**已安装 App** 的版本号（/Applications/.../Info.plist）比较。
+    github 通道先直连，失败且内核在跑时走节点代理；local 通道直连本机 7878。"""
     cfg = read_config()
     if 'error' in cfg:
         return cfg
@@ -1143,26 +1242,14 @@ def check_update(args):
         channel = 'github'
     endpoint = ('http://127.0.0.1:7878/latest.json' if channel == 'local' else
                 'https://github.com/Zunzhe966/zun-zhe-wang-luo-guan-li/releases/latest/download/latest.json')
-    # 当前版本：以源码 tauri.conf.json 为准（与本机开发构建一致）
-    try:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(root, 'src-tauri', 'tauri.conf.json')) as f:
-            current = json.load(f)['version']
-    except Exception as e:
-        return {'error': f'读取当前版本失败: {e}'}
-    # 拉远端 feed：github 走节点代理（被墙），local 直连
-    try:
-        if channel == 'local':
-            feed = json.loads(_OPENER.open(endpoint, timeout=5).read())
-        else:
-            proxy_handler = urllib.request.ProxyHandler(
-                {'http': f'http://127.0.0.1:{PROXY_PORT}', 'https': f'http://127.0.0.1:{PROXY_PORT}'})
-            opener = urllib.request.build_opener(proxy_handler)
-            feed = json.loads(opener.open(endpoint, timeout=15).read())
-    except Exception as e:
+    current = installed_app_version()
+    if not current:
+        return {'error': '读取已安装 App 版本失败（/Applications 下找不到 App）'}
+    feed, err = _fetch_update_json(endpoint, channel, timeout=20)
+    if feed is None:
         hint = ('（本地通道需先 cd scripts/updater-feed && python3 -m http.server 7878 --bind 127.0.0.1）'
-                if channel == 'local' else '（GitHub 需要节点代理可用，确认代理已启动）')
-        return {'error': f'检查更新失败: {e} {hint}', 'channel': channel, 'endpoint': endpoint}
+                if channel == 'local' else '（GitHub 直连失败；可先点「开启分流」再试）')
+        return {'error': f'检查更新失败: {err} {hint}', 'channel': channel, 'endpoint': endpoint}
     latest = feed.get('version', '')
     def _v(s):
         try:
@@ -1211,16 +1298,10 @@ def apply_update(args):
         channel = 'github'
     feed_url = ('http://127.0.0.1:7878/latest.json' if channel == 'local' else
                 'https://github.com/Zunzhe966/zun-zhe-wang-luo-guan-li/releases/latest/download/latest.json')
-    try:
-        if channel == 'local':
-            feed = json.loads(_OPENER.open(feed_url, timeout=5).read())
-        else:
-            proxy_handler = urllib.request.ProxyHandler(
-                {'http': f'http://127.0.0.1:{PROXY_PORT}', 'https': f'http://127.0.0.1:{PROXY_PORT}'})
-            feed = json.loads(urllib.request.build_opener(proxy_handler).open(feed_url, timeout=20).read())
-    except Exception as e:
-        hint = '（本地通道需先起 7878 测试源）' if channel == 'local' else '（github 通道需节点代理可用）'
-        return {'error': f'拉取更新信息失败: {e} {hint}'}
+    feed, err = _fetch_update_json(feed_url, channel, timeout=20)
+    if feed is None:
+        hint = '（本地通道需先起 7878 测试源）' if channel == 'local' else '（GitHub 直连失败；可先点「开启分流」再试）'
+        return {'error': f'拉取更新信息失败: {err} {hint}'}
     machine = os.uname().machine
     platform = 'darwin-aarch64' if machine in ('arm64', 'aarch64') else f'darwin-{machine}'
     plat = feed.get('platforms', {}).get(platform)
@@ -1234,17 +1315,9 @@ def apply_update(args):
         return {'error': f'github 通道包 URL 不在允许域名: {pkg_url}'}
     tmpdir = tempfile.mkdtemp(prefix='magic-agent-update-')
     tar_path = os.path.join(tmpdir, 'update.tar.gz')
-    try:
-        if channel == 'local':
-            with open(tar_path, 'wb') as f:
-                f.write(_OPENER.open(pkg_url, timeout=180).read())
-        else:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-                {'http': f'http://127.0.0.1:{PROXY_PORT}', 'https': f'http://127.0.0.1:{PROXY_PORT}'}))
-            with opener.open(pkg_url, timeout=180) as r, open(tar_path, 'wb') as f:
-                shutil.copyfileobj(r, f)
-    except Exception as e:
-        return {'error': f'下载更新包失败: {e}'}
+    dl_err = _download_update_pkg(pkg_url, tar_path, channel, timeout=180)
+    if dl_err:
+        return {'error': f'下载更新包失败: {dl_err}'}
     try:
         out = subprocess.run([_VERIFY_PYTHON, '-c', _VERIFY_SCRIPT, tar_path,
                               plat['signature'], _MAGIC_AGENT_PUB32_HEX],
@@ -1766,11 +1839,9 @@ def create_http_server(port=19092):
         def _authenticated(self):
             return self.headers.get('Authorization', '') == 'Bearer ' + token
 
-        def _request_authorized(self):
-            # 无 Origin = 本机原生客户端（launchd/脚本/CLI）。浏览器请求一定带
-            # Origin，必须同时通过来源白名单和 bearer 校验，保留 CSRF 防护。
-            origin = self.headers.get('Origin')
-            return origin is None or self._authenticated()
+        # v0.5.1 安全收紧：不再用「没有 Origin」当免鉴权理由——
+        # 本机任意进程都可以发不带 Origin 的请求。除只读的 /health 外，
+        # /extension 与 /rpc 一律要求 Bearer token（token 文件 0600）。
 
         def _send(self, code, body, ctype='application/json'):
             try:
@@ -1802,10 +1873,15 @@ def create_http_server(port=19092):
             self._send(204, b'', ctype='text/plain')
 
         def do_GET(self):
-            if not self._request_authorized():
+            path = self.path.rstrip('/')
+            # /health 只返回 {ok:true}，无任何信息/操作，保留给探活工具
+            if path in ('', '/health'):
+                self._send(200, json.dumps({'ok': True, 'server': 'magic-agent'}).encode())
+                return
+            if not self._authenticated():
                 self._send(401, b'bearer token required', ctype='text/plain')
                 return
-            if self.path.rstrip('/') in ('', '/health', '/extension'):
+            if path == '/extension':
                 self._send(200, json.dumps({'ok': True, 'server': 'magic-agent'}).encode())
             else:
                 self._send(404, b'not found', ctype='text/plain')
@@ -1814,7 +1890,7 @@ def create_http_server(port=19092):
             if not self._origin_allowed():
                 self._send(403, b'forbidden origin', ctype='text/plain')
                 return
-            if not self._request_authorized():
+            if not self._authenticated():
                 self._send(401, b'bearer token required', ctype='text/plain')
                 return
             if self.path.rstrip('/') not in ('/extension', '/rpc'):

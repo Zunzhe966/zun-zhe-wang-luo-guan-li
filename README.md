@@ -62,7 +62,7 @@
 - 自检/更新：`doctor`、`check_update`、`apply_update`、`list_free_models`、`guide`
 - 云服务器：`list_servers`、`select_server`、`server_metrics`、`ssh_exec`
 
-HTTP 桥（`/extension`）需要 Bearer token，且拒绝跨站 Origin；原生客户端（无 Origin）兼容。安装向导见 `mcp/README.md`。
+HTTP 桥（`/extension`、`/rpc`）一律需要 Bearer token（不再因"没有 Origin"放行）；`/health` 只读免鉴权；跨站 Origin 一律 403。token 在 `~/Library/Application Support/magic-agent/http-bridge.token`（0600）。安装向导见 `mcp/README.md`。
 
 **给 AI 的约定**：用户说"上不了网/网络坏了"时，先调 `restore_network`，它会关代理、修 DNS、并实际测试联网结果，返回人话结论；不要自行改系统设置。
 

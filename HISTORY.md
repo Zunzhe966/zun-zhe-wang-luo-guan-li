@@ -35,9 +35,20 @@
 | v0.2.11 | 2026-09-23 | —（未打 tag） | 工作区 | **信任版（P0）**：P0-1 系统代理逐服务对账（消灭 any_success 假账 + parse_port 潜伏 bug）、P0-4 崩溃自愈（启动自检死端口残留自动恢复直连 + UI 提示）；前序工作区含 listener 钉回环、root 日志收权、文档全面重写（见下） |
 | v0.4.2 | 2026-11-07 | `v0.4.2` | 工作区 | **不再劫持整个网络**：系统代理→PAC 白名单 + `; DIRECT` fail-open；DNS 健康闸门（钉死 DNS 拒绝接管 + 一键修回 DHCP）；登录自愈 LaunchAgent（断电重启自动恢复）；清 `Server: off` 类脏残留 |
 | v0.4.3 | 2026-12-18 | `v0.4.3` | 工作区 | **默认零系统改动**：entryMode（off 默认 / pac / system）；PAC 白名单与域名规则同源、无默认名单；`entry_active` 状态口径修复；MCP 侧补齐入口模式与 PAC；入口模式切换即时生效；文档/CONTRACT 同步 |
+| v0.5.1 | 2026-12-18 | `v0.5.1` | `cd67991` | **稳住**：MCP 更新工具修复（已装版本、直连/代理回退）；配置双写加 flock 锁；HTTP 桥一律要 token；启动自动静默检查更新 |
 | v0.5.0 | 2026-12-18 | `v0.5.0` | `302271a` | **做减法**：状态只有「正常/分流中」；删账本/巡检/体检/PAC/entryMode/第三方清杀/确认模式；「恢复正常网络」=回到已知正常并真实探测；打开 App 不自动接管；MCP 27 工具、核心委托 `--cli`（单一实现） |
 
 > 版本号以 `tauri.conf.json` 为准。v0.2.1 只改过内部版本号、未单独发版。
+
+---
+
+### 2026-12-18 · v0.5.1 · 稳定补丁（不崩、少坑）
+
+- **MCP 更新工具修复**：`check_update` 之前读源码 `tauri.conf.json` 的版本（源码领先已装 App 时误报"已是最新"）→ 改读 `/Applications/.../Info.plist` 的 `CFBundleShortVersionString`；`apply_update`/`check_update` 的 GitHub 通道之前强制走 `127.0.0.1:7893`（内核没开就失败）→ 改为先直连、失败且内核在跑时自动走节点代理重试，下载同样回退。
+- **配置写入加锁**：Rust `config::save` 与 Python `write_config` 共用 `config.json.lock` 上的 `flock`，把「读旧值→比较→写新值」串行化；等待上限 10 秒，超时返回明确错误。实测：Python 持锁时 Rust 保存会等待（3.5s 后成功），释放立即成功。
+- **HTTP 桥鉴权收紧**：`/extension`、`/rpc` 无论有没有 `Origin` 一律要求 `Authorization: Bearer <token>`；仅 `/health` 只读免鉴权；跨站 Origin 仍 403。
+- **启动自动检查更新**：App 启动 3 秒后静默 `check_channel_update`（有新版本才弹一次确认，可跳过该版本）；`check_channel_update` 在内核在跑时也套代理 env。
+- 测试：Rust 56 passed；Python 17 passed（+4：无 Origin 需 token、Info.plist 版本读取、已装版本比较、更新 opener 顺序、配置锁）；前端构建通过。
 
 ---
 

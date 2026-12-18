@@ -235,18 +235,27 @@ def test_http_bridge_allows_native_health_without_origin_or_token(monkeypatch):
         httpd.server_close()
 
 
-def test_http_bridge_allows_native_jsonrpc_without_origin_or_token(monkeypatch):
-    """非浏览器客户端（无 Origin）不能被 bearer 鉴权破坏兼容性。"""
-    monkeypatch.setattr(server, 'HTTP_BRIDGE_TOKEN', 'a' * 64)
+def test_http_bridge_requires_token_even_without_origin(monkeypatch):
+    """v0.5.1 安全收紧：无 Origin 不再免鉴权（本机任意进程都能伪造无 Origin 请求）。"""
+    token = 'a' * 64
+    monkeypatch.setattr(server, 'HTTP_BRIDGE_TOKEN', token)
     httpd = server.create_http_server(0)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     port = httpd.server_address[1]
     try:
-        conn = HTTPConnection('127.0.0.1', port, timeout=5)
         body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}).encode()
+        conn = HTTPConnection('127.0.0.1', port, timeout=5)
+        conn.request('POST', '/extension', body=body, headers={'Content-Type': 'application/json'})
+        denied = conn.getresponse()
+        assert denied.status == 401
+        denied.read()
+        conn.close()
+
+        conn = HTTPConnection('127.0.0.1', port, timeout=5)
         conn.request('POST', '/extension', body=body, headers={
             'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + token,
         })
         response = conn.getresponse()
         assert response.status == 200
@@ -256,3 +265,59 @@ def test_http_bridge_allows_native_jsonrpc_without_origin_or_token(monkeypatch):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_installed_app_version_reads_info_plist(monkeypatch, tmp_path):
+    import plistlib
+    bundle = tmp_path / '尊者网络管理.app' / 'Contents'
+    bundle.mkdir(parents=True)
+    with open(bundle / 'Info.plist', 'wb') as f:
+        plistlib.dump({'CFBundleShortVersionString': '0.5.1'}, f)
+    monkeypatch.setattr(server, '_APP_BUNDLES', [str(tmp_path / '尊者网络管理.app')])
+    assert server.installed_app_version() == '0.5.1'
+
+
+def test_check_update_compares_installed_version(monkeypatch):
+    monkeypatch.setattr(server, 'read_config', lambda: {'updateChannel': 'github'})
+    monkeypatch.setattr(server, 'installed_app_version', lambda: '0.5.0')
+    monkeypatch.setattr(server, '_fetch_update_json', lambda url, channel, timeout=20: (
+        {'version': '0.5.1', 'notes': 'fix'}, ''))
+    r = server.call_tool('check_update', {})
+    assert r['currentVersion'] == '0.5.0'
+    assert r['available'] is True
+    assert r['latestVersion'] == '0.5.1'
+
+    monkeypatch.setattr(server, '_fetch_update_json', lambda url, channel, timeout=20: (
+        {'version': '0.5.0', 'notes': ''}, ''))
+    assert server.call_tool('check_update', {})['available'] is False
+
+
+def test_update_download_openers_prefer_direct_then_proxy(monkeypatch):
+    monkeypatch.setattr(server, 'mihomo_running', lambda: False)
+    labels = [x[0] for x in server._update_openers()]
+    assert labels == ['direct']
+    monkeypatch.setattr(server, 'mihomo_running', lambda: True)
+    labels = [x[0] for x in server._update_openers()]
+    assert labels == ['direct', 'proxy']
+
+
+def test_write_config_uses_cross_process_lock(monkeypatch, tmp_path):
+    import fcntl
+    cfg_path = tmp_path / 'config.json'
+    monkeypatch.setattr(server, 'CONFIG_PATH', str(cfg_path))
+    cfg = {'nodes': [], 'servers': [], 'apps': [], 'domainRules': []}
+    server.write_config(cfg)
+    assert (tmp_path / 'config.json.lock').exists()
+    assert json.loads(cfg_path.read_text())['nodes'] == []
+
+    held = open(str(cfg_path) + '.lock', 'a+')
+    fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        try:
+            server.write_config(cfg, lock_timeout=0.2)
+            raise AssertionError('应当因锁被占用而失败')
+        except RuntimeError as e:
+            assert '写入' in str(e)
+    finally:
+        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+        held.close()

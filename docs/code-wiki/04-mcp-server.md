@@ -42,10 +42,11 @@
 
 ## HTTP 桥（可选，19092）
 
-- `/health` 无鉴权（原生探测）。
-- `/extension`：带 `Origin` 时必须同源 + Bearer token；无 `Origin` 的原生客户端（launcher）兼容放行。
+- `/health` 只读免鉴权（探活）。
+- `/extension`、`/rpc`：一律要求 Bearer token；带 `Origin` 时还必须同源。**不再**以"没有 Origin"作为免鉴权理由。
 - token 存 `~/Library/Application Support/magic-agent/http-bridge.token`（0600）。
-- 跨站请求 403；缺 token 的浏览器请求 401。
+- 跨站请求 403；缺 token 的任何请求 401。
+- 更新工具：`check_update` 读已安装 App 的 `Info.plist` 版本；`apply_update` 先直连，失败且内核在跑时自动走代理重试。
 
 ## 回归测试（13 项）
 

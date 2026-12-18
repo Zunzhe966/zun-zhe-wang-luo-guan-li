@@ -52,8 +52,9 @@
 - 内核用户态运行；禁止恢复 sudo/root 启动、osascript 提权、特权控制器脚本。
 - TUN 关闭（`tun.enable: false`）；所有监听端口绑定 127.0.0.1。
 - `mihomo.yaml` 与日志权限 0600；API secret 不返回给前端；SSH 明文不落盘。
-- HTTP 桥：跨站 Origin 必须 403；`/extension` 需要 Bearer token；无 Origin 的原生客户端与 `/health` 兼容。
-- 配置写入禁止"把有节点/服务器/订阅的配置整份清空"（Rust 与 Python 同口径）；`config::save` 原子写（tmp+rename）。
+- HTTP 桥：跨站 Origin 必须 403；`/extension`、`/rpc` **一律**要求 Bearer token（无 Origin 不等于可信，本机任意进程都可发无 Origin 请求）；仅 `/health` 只读免鉴权。
+- 配置写入禁止"把有节点/服务器/订阅的配置整份清空"（Rust 与 Python 同口径）；`config::save` 原子写（tmp+rename）；Rust 与 Python 用同一把 flock 文件锁（`config.json.lock`）串行化写。
+- 更新：App 启动时静默检查（可在对话框跳过该版本）；MCP `check_update` 以**已安装 App** 的 Info.plist 版本为准；GitHub 通道直连失败且内核在跑时自动走代理重试。
 - 更新包必须 Ed25519 验签（Blake2b-512 摘要）。
 
 ## 六、回归基线
