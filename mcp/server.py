@@ -1284,6 +1284,28 @@ print(keyid)
 '''
 
 
+def _find_verify_python():
+    """找一个带 cryptography 库的 Python 来做 Ed25519 验签。
+    之前写死 /usr/local/bin/python3 —— 换机器 / Python 升级就失效。"""
+    cands = []
+    env = os.environ.get('MAGIC_AGENT_VERIFY_PYTHON')
+    if env:
+        cands.append(env)
+    cands += [sys.executable, '/usr/local/bin/python3', '/opt/homebrew/bin/python3', '/usr/bin/python3']
+    seen = set()
+    for c in cands:
+        if not c or c in seen or not os.path.exists(c):
+            continue
+        seen.add(c)
+        try:
+            r = subprocess.run([c, '-c', 'import cryptography'], capture_output=True, timeout=10)
+            if r.returncode == 0:
+                return c
+        except Exception:
+            pass
+    return ''
+
+
 def apply_update(args):
     """通过 MCP 触发 App 自更新（智能体可控的升级手段）。
     流程：拉 feed → 下载 darwin-aarch64 包与签名 → Blake2b-512+Ed25519 验签
@@ -1318,8 +1340,11 @@ def apply_update(args):
     dl_err = _download_update_pkg(pkg_url, tar_path, channel, timeout=180)
     if dl_err:
         return {'error': f'下载更新包失败: {dl_err}'}
+    verify_py = _find_verify_python()
+    if not verify_py:
+        return {'error': '找不到带 cryptography 库的 Python，无法验签，已取消安装（请改用 App 设置页的检查更新）'}
     try:
-        out = subprocess.run([_VERIFY_PYTHON, '-c', _VERIFY_SCRIPT, tar_path,
+        out = subprocess.run([verify_py, '-c', _VERIFY_SCRIPT, tar_path,
                               plat['signature'], _MAGIC_AGENT_PUB32_HEX],
                              capture_output=True, text=True, timeout=60)
         if out.returncode != 0:
@@ -1327,7 +1352,7 @@ def apply_update(args):
         if out.stdout.strip() != _MAGIC_AGENT_KEYID_HEX:
             return {'error': f"签名 keyid 不匹配: {out.stdout.strip()}，拒绝安装"}
     except FileNotFoundError:
-        return {'error': f'验签解释器不存在: {_VERIFY_PYTHON}（需 cryptography 库）'}
+        return {'error': f'验签解释器不存在: {verify_py}（需 cryptography 库）'}
     extract_dir = os.path.join(tmpdir, 'extract')
     os.makedirs(extract_dir, exist_ok=True)
     subprocess.run(['tar', '-xzf', tar_path, '-C', extract_dir], check=True)
@@ -1351,8 +1376,17 @@ def apply_update(args):
     if os.path.exists(dest):
         shutil.rmtree(dest, ignore_errors=True)
     shutil.move(app_path, dest)
+    # v0.5.2：装完自动重新打开 App（旧实现只留一句"请重新打开"，非技术用户不会操作）
+    relaunched = False
+    try:
+        time.sleep(0.5)
+        r = subprocess.run(['/usr/bin/open', '-a', dest], capture_output=True, timeout=15)
+        relaunched = (r.returncode == 0)
+    except Exception:
+        pass
     return {'installed': True, 'version': feed.get('version'), 'appPath': dest,
-            'channel': channel, 'note': '已安装到 /Applications，请重新打开 App'}
+            'channel': channel, 'relaunched': relaunched,
+            'note': '已安装并重新打开 App' if relaunched else '已安装到 /Applications，请重新打开 App'}
 
 
 def check_network():

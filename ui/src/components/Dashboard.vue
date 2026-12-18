@@ -40,7 +40,7 @@
         <div class="stat-sub">{{ status?.proxyRunning && status?.systemProxy ? '指定软件/网站走服务器，其余直连' : '没有使用分流，和正常电脑一样' }}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">DNS 解析</div>
+        <div class="stat-label">网络解析</div>
         <div class="stat-value" :class="dns ? (dns.ok ? 'good' : 'warn') : ''">
           {{ dnsBusy ? '检测中…' : (dns ? (dns.ok ? '正常' : '异常') : '未检测') }}
         </div>
@@ -52,7 +52,7 @@
         <div class="stat-sub">软件 {{ appProxyCount }} 条 · 域名 {{ domainRuleCount }} 条</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">混合端口</div>
+        <div class="stat-label">分流端口</div>
         <div class="stat-value">{{ status?.proxyPort ?? '—' }}</div>
         <div class="stat-sub">内核{{ status?.proxyRunning ? '运行中' : '已停止' }}</div>
       </div>
@@ -84,8 +84,8 @@
         </div>
       </div>
       <p class="muted" style="margin-top: 10px;">
-        开启分流时：系统代理指向本机 {{ status?.proxyPort ?? 7891 }}，由内核按上面规则决定直连还是走服务器。
-        任何异常（软件崩溃、关机重启、点「恢复正常网络」）都会自动恢复成正常电脑的网络。
+        开启分流后：只有上面列出的软件和网站走服务器，其他全部走正常网络。
+        任何时候点「恢复正常网络」，都会回到正常电脑的上网状态。
       </p>
     </section>
   </div>

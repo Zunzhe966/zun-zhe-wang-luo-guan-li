@@ -35,10 +35,21 @@
 | v0.2.11 | 2026-09-23 | —（未打 tag） | 工作区 | **信任版（P0）**：P0-1 系统代理逐服务对账（消灭 any_success 假账 + parse_port 潜伏 bug）、P0-4 崩溃自愈（启动自检死端口残留自动恢复直连 + UI 提示）；前序工作区含 listener 钉回环、root 日志收权、文档全面重写（见下） |
 | v0.4.2 | 2026-11-07 | `v0.4.2` | 工作区 | **不再劫持整个网络**：系统代理→PAC 白名单 + `; DIRECT` fail-open；DNS 健康闸门（钉死 DNS 拒绝接管 + 一键修回 DHCP）；登录自愈 LaunchAgent（断电重启自动恢复）；清 `Server: off` 类脏残留 |
 | v0.4.3 | 2026-12-18 | `v0.4.3` | 工作区 | **默认零系统改动**：entryMode（off 默认 / pac / system）；PAC 白名单与域名规则同源、无默认名单；`entry_active` 状态口径修复；MCP 侧补齐入口模式与 PAC；入口模式切换即时生效；文档/CONTRACT 同步 |
+| v0.5.2 | 2026-12-19 | `v0.5.2` | 工作区 | **防呆**：开启分流前实测节点（不通就拦住并说人话）；崩溃/异常写本地 panic 日志；AI 更新不再写死 Python 路径、装完自动重开 App；总览去掉技术词 |
 | v0.5.1 | 2026-12-18 | `v0.5.1` | `cd67991` | **稳住**：MCP 更新工具修复（已装版本、直连/代理回退）；配置双写加 flock 锁；HTTP 桥一律要 token；启动自动静默检查更新 |
 | v0.5.0 | 2026-12-18 | `v0.5.0` | `302271a` | **做减法**：状态只有「正常/分流中」；删账本/巡检/体检/PAC/entryMode/第三方清杀/确认模式；「恢复正常网络」=回到已知正常并真实探测；打开 App 不自动接管；MCP 27 工具、核心委托 `--cli`（单一实现） |
 
 > 版本号以 `tauri.conf.json` 为准。v0.2.1 只改过内部版本号、未单独发版。
+
+---
+
+### 2026-12-19 · v0.5.2 · 防呆补丁（不加功能，只堵坑）
+
+- **开启前先测节点**：`core::start` 在设置系统代理之前用 mihomo API 实测 `PROXY` 组当前节点到 gstatic 的延迟（5 秒）；不通 → 停内核、拒绝开启，并提示「当前节点连不通…请换节点或更新订阅」。修复了「Texas 已失效、点开启反而上不了网」这类问题。
+- **崩溃留痕**：全局 panic hook 把时间与原因追加到 `~/Library/Logs/magic-agent/panic.log`（>1MB 重置），只写本地文件，不改变行为。
+- **AI 更新加固**：验签用的 Python 不再写死 `/usr/local/bin/python3`（依次探测 `MAGIC_AGENT_VERIFY_PYTHON` / `sys.executable` / `/usr/local/bin/python3` / `/opt/homebrew/bin/python3` / `/usr/bin/python3`，并验证能 import cryptography）；`apply_update` 安装成功后自动重新打开 App。
+- **总览说人话**：「DNS 解析」→「网络解析」、「混合端口」→「分流端口」，底部说明去掉端口/内核等技术词。
+- 测试：Rust 57 passed（+1 节点延迟应答解析）；Python 18 passed（+1 验签 Python 探测）；前端构建通过。
 
 ---
 

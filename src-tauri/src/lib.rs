@@ -1049,7 +1049,36 @@ pub fn install_selfheal_agent() -> Result<String, String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 全局错误留痕：任何线程 panic 时把时间与原因追加到
+/// `~/Library/Logs/magic-agent/panic.log`（>1MB 时滚动重置）。
+/// 只写本地文件，不联网，不改变崩溃后的行为；用于“崩了之后能知道为什么”。
+fn install_panic_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(home) = dirs::home_dir() {
+            let dir = home.join("Library/Logs/magic-agent");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("panic.log");
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > 1024 * 1024 {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                use std::io::Write;
+                let _ = writeln!(f, "ts={secs} panic: {info}");
+            }
+        }
+        default_hook(info);
+    }));
+}
+
 pub fn run() {
+    install_panic_logger();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGTERM, handle_term_signal as *const () as libc::sighandler_t);

@@ -49,6 +49,14 @@ pub fn start() -> Result<MihomoStatus, String> {
         let app_rules = effective_app_rules(&cfg);
         m.start(&cfg, &[], &app_rules)?;
     }
+    // v0.5.2：改系统代理之前先实测当前节点。节点失效却把系统代理指过去 =
+    // 用户点了“开启”反而上不了网（Texas 失效事故的教训）。
+    if let Err(e) = check_current_node(&cfg, 5000) {
+        let _ = m.stop();
+        return Err(format!(
+            "当前节点连不通（{e}）。请到「云服务器」页换一个可用节点，或更新订阅后再开启分流。"
+        ));
+    }
     let st = system_proxy::set_system_proxy(true, m.port)?;
     if !st.all_ok {
         // 半套状态比不开启更糟：停内核 + 恢复正常
@@ -64,6 +72,49 @@ pub fn start() -> Result<MihomoStatus, String> {
         ));
     }
     Ok(m.status())
+}
+
+/// 通过 mihomo 内核实测 PROXY 组当前节点到 gstatic 的延迟。
+/// 成功 → Ok(延迟毫秒)；失败 → Err(原因)。纯函数解析部分可单测。
+fn check_current_node(cfg: &AppConfig, timeout_ms: u64) -> Result<u32, String> {
+    let secret = cfg.api_secret.clone().unwrap_or_default();
+    let url = format!(
+        "http://127.0.0.1:{}/proxies/PROXY/delay?timeout={timeout_ms}&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
+        crate::mihomo::API_PORT
+    );
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args(["-sS", "--max-time", "8"]);
+    if !secret.is_empty() {
+        cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
+    }
+    cmd.arg(&url);
+    let out = cmd.output().map_err(|e| format!("无法发起节点测试: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_delay_response(&text)
+}
+
+fn parse_delay_response(text: &str) -> Result<u32, String> {
+    match serde_json::from_str::<serde_json::Value>(text.trim()) {
+        Ok(v) => {
+            if let Some(d) = v.get("delay").and_then(|d| d.as_u64()) {
+                Ok(d as u32)
+            } else {
+                let msg = v
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("节点无应答");
+                Err(msg.chars().take(120).collect())
+            }
+        }
+        Err(_) => {
+            let short: String = text.trim().chars().take(120).collect();
+            Err(if short.is_empty() {
+                "节点无应答".to_string()
+            } else {
+                short
+            })
+        }
+    }
 }
 
 /// 关闭分流：停内核 + 关闭所有代理/PAC 入口（不碰 DNS —— 正常 DNS 不需要动）。
@@ -276,4 +327,18 @@ pub fn settings_to_app_rules(
         out.push((paths, target));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delay_response_success_and_errors() {
+        assert_eq!(parse_delay_response(r#"{"delay":1039}"#), Ok(1039));
+        let e = parse_delay_response(r#"{"message":"An error occurred"}"#).unwrap_err();
+        assert!(e.contains("error"));
+        assert!(parse_delay_response("").is_err());
+        assert!(parse_delay_response("<html>oops</html>").is_err());
+    }
 }

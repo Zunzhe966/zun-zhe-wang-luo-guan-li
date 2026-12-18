@@ -321,3 +321,11 @@ def test_write_config_uses_cross_process_lock(monkeypatch, tmp_path):
     finally:
         fcntl.flock(held.fileno(), fcntl.LOCK_UN)
         held.close()
+
+
+def test_find_verify_python_returns_empty_when_no_candidate_has_cryptography(monkeypatch):
+    """没有可用的 cryptography 时必须明确返回空，让 apply_update 安全取消而不是崩。"""
+    class R:
+        returncode = 1
+    monkeypatch.setattr(server.subprocess, 'run', lambda *a, **k: R())
+    assert server._find_verify_python() == ''
