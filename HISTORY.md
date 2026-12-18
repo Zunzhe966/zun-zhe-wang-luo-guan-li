@@ -1,5 +1,14 @@
 # 版本历史与变更记录（HISTORY）
 
+> **2026-12-18 附记 · 用户配置找回**
+> 12-05 08:42 配置被清空（12-05 会话已定位：某次 `save_config`/`write_config` 把空对象整份写回，无备份无护栏）。
+> 12-18 从 WorkBuddy 修改备份 `~/.workbuddy/workspace/sessions/54a25c17-.../modify_backup/1.m.2eb55b82.config.json`（10-25 20:31）找回真实配置：
+> 2 个节点（搬瓦工直连 / Texas住宅）、1 台服务器（搬瓦工 104.160.40.35:22022 root key）、33 条域名规则、101 个软件规则。
+> 恢复时删除了 v0.5.0 已移除字段，updateChannel 设为 github；空配置留档 `config.json.bak.20261218141258`；
+> 另存一份 `~/AppBackup/magic-agent-config-restored-20261218.json`。
+> 核对：`--cli status` 显示 nodes=2、selectedNode=搬瓦工直连；MCP list_servers/list_nodes/list_domain_rules/list_apps 正常；SSH 用恢复的密钥连通（hostname=quality-baud-1.localdomain）；系统代理仍为关闭。
+
+
 > **这份文档记录：每个版本做了什么、对应哪个 git 提交号，以及开发中的「想法变化」和「增/删项」。**
 > 项目只有一条主线（`main` 分支），**历史全部保存在 git 里，不另设 backup 目录**。
 > 架构红线见 `CONTRACT.md`；产品设计见 `docs/设计.md`；使用说明见 `README.md`。
