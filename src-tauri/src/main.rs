@@ -6,6 +6,10 @@
 // 其余开关是给支持排障用的：不弹窗、不初始化 Tauri、直接打印结果。
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // v0.5.0：给 AI 的 MCP 适配层用的命令行入口（一套核心，不重复实现）
+    if args.first().map(|s| s.as_str()) == Some("--cli") {
+        std::process::exit(magic_agent_lib::cli_main(&args[1..]));
+    }
     if args.iter().any(|a| a == "--selfheal") {
         std::process::exit(magic_agent_lib::selfheal());
     }

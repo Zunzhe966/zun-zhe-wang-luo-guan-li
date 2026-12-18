@@ -1,5 +1,5 @@
 /// 调试/校验工具：从 stdin 读 config.json（JSON），把 Rust 引擎生成的 mihomo 规则
-/// 逐行打印到 stdout。供 scripts/check_parity.py 与 Python 引擎做一致性 diff。
+/// 逐行打印到 stdout。调试/校验用（现在规则只有 Rust 一份实现）。
 use magic_agent_lib::config::AppConfig;
 use magic_agent_lib::settings_to_app_rules;
 

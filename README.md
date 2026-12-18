@@ -1,237 +1,124 @@
 # 尊者网络管理（Network Manager）
 
-> macOS 桌面软件，定位是**本机网络的管理员**：**一键归序** + **按软件精确分流** + **云服务器 SSH 控制台** + **AI 客户端（MCP）控制入口**。
-> （产品更名「尊者网络管理」在重构 P2 阶段落地，路线见 [docs/重构计划.md](./docs/重构计划.md)；设计立场见 [docs/设计.md](./docs/设计.md)。）
+> macOS 桌面网络管理工具：**默认就是正常电脑的上网状态**；点「开启分流」后，只有你指定的软件和网站走服务器，其余全部直连；点「恢复正常网络」一键回到正常。
 
 ---
 
-## 一、这是什么
+## 一、它解决什么问题
 
-一个跑在 macOS 上的网络管理工具，核心理念与现有代理软件（Clash Verge / FlClash / Surge 等）**完全不同**：
+很多代理软件会把整台电脑的网络都改道，一旦软件崩了、关机了，系统里留下指向死端口的代理或写死的 DNS，整机就上不了网，还不懂电脑的话基本救不回来。
 
-**现有工具的痛点**：TUN 全接管 + `MATCH` 全局代理，整台电脑几乎所有流量都进隧道；多个代理软件互抢端口和系统代理，崩了就留下指向死端口的半套配置，全机莫名断网。
+这个软件的原则反过来：
 
-**本软件的做法**：开启即接管——审计本机网络混乱源（竞品进程、端口残留、系统代理逐服务状态），把出口收敛到两条物理隔离的确定路径，每个联网软件独立指定走代理/直连；关闭或还原时按账本回到接管前。（审计/账本/回滚闭环已于 v0.3.0 交付：只读体检 + 接管账本 + 对账不达标自动回滚 + 一键还原 + 漂移巡检；产品更名「网络管理」在 P2，进度如实标注于 docs/重构计划.md。）
+1. **默认什么都不碰**。不安装、不开启时，电脑网络和没装这个软件一样。
+2. **只有一个开关**：「开启分流」把系统代理指向本机内核（127.0.0.1:7891），按规则分流；「恢复正常网络」关掉所有代理、修掉写死且不通的 DNS，并真的探测能否上网。
+3. **任何异常都回到正常**：软件崩溃、被强杀、关机重启、点退出——系统代理都会被关掉；开机登录时还有一个自愈小程序兜底（清理残留 + 修复被写死且不通的 DNS）。
+4. **打开软件不会自动接管**：只有你点「开启分流」才会改系统网络。
 
----
-
-## 二、核心能力
-
-### 1. 按软件分流（最大差异化）
-
-- 扫描本机 App（`/Applications`、`/System/Applications`）和常驻后台进程，列出 Chrome、Safari、微信、QQ、Telegram 等。
-- 每个软件独立设置：**走代理 / 直连**。
-- 精确到「Chrome 走云服务器、Safari 走本机、微信直连、Telegram 走节点」这种粒度。
-- 支持「裸二进制白名单」：非 `.app` 的可执行文件（如自建监控 daemon）也能按进程路径精确分流。
-
-### 2. 双路出口（决策权在你，不在软件）
-
-软件**不替你做国内外自动分流**，而是给你两条物理上分开的「路」（均只绑 `127.0.0.1`，局域网不可达）：
-
-| 路 | 端口 | 行为 |
-|---|---|---|
-| 本机直连 | `127.0.0.1:7892` | 进来的流量全部本机直连，绝不碰节点 |
-| 节点代理 | `127.0.0.1:7893` | 进来的流量全部走节点，连国内域名也强制走 |
-
-你（或 AI 智能体）看清目标后自己拍板走哪条，进去后不再被二次判断。配套 `probe_route` 工具可以实测两条路到同一目标的延迟和吞吐，用数据说话。
-
-### 3. 流量入口模式（v0.4.3，默认不碰系统设置）
-
-> **v0.4.3 重大变更**：默认入口模式改为 **`off`（不改系统网络设置）**。
-
-| 模式 | 行为 | 系统设置被改动？ |
-|---|---|---|
-| `off`（默认） | 只启动内核、开本地端口：7892 无条件直连、7893 无条件走节点、7891 按规则分流 | **否**（不写代理/PAC/DNS） |
-| `pac` | 白名单 PAC：只有「域名分流」里目标不是「直连」的域名才进 7891，其余物理直连；代理不可用时自动回退直连（fail-open） | 是（只写 PAC，且名单为空时拒绝下发） |
-| `system` | 全局系统 HTTP/HTTPS/SOCKS 代理指向 127.0.0.1:7891 | 是（按软件分流依赖它） |
-
-**为什么默认 off**：2026-11 真机事故——系统代理残留指向死端口 + `Server: off` 脏值 + DNS 被钉死，叠成整机断网三天。只要软件写系统设置，就有"它死了网络也死了"的单点。off 模式把故障半径降到 0：**软件跑了就提供端口，没跑/崩了/卸载了，系统网络完全不受影响**。
-在设置页切换入口模式；`pac`/`system` 模式仍然保留完整的接管账本、失败自动回滚与登录自愈兜底。
-关机/断电/崩溃后，登录自愈 LaunchAgent（`com.magic.agent.selfheal`）会检测"内核不在但入口还在"并清除。
-
-### 4. 启动即清理混乱源（仅 pac/system 接管模式下）
-
-> v0.4.3 起：**`off` 模式启动时不会杀任何第三方代理，也不会清任何系统代理设置**。只有用户显式选择 `pac`/`system` 接管模式，App 启动（各 800ms 后）与每次启动代理时才会清理第三方代理进程（FlClash/Clash Verge/sing-box 等 24+12 个名单，只匹配可执行文件路径防误杀）。清理行为不记账（CONTRACT：启动清理 ≠ 接管），显式接管入口才记账。
-
-App 启动与每次开启代理时，自动检测并清理第三方代理软件进程（FlClash/Clash Verge/sing-box 等 24+12 个名单，只匹配可执行文件路径防误杀），让系统回到干净状态再建立自己的秩序。v0.3.0 已升级为「审计 → 记账 → 接管 → 对账不达标自动回滚 → 一键还原」的完整闭环：接管前可选逐项确认（设置页开关），接管中漂移巡检提示，还原按账本回到接管前原值。
-
-### 5. 云服务器控制台
-
-- 添加/保存多台服务器（主机、端口、用户名、密钥/密码、备注）。
-- 内置 SSH 终端（xterm.js），像 FinalShell 一样直接在软件里敲命令。
-- 一键探针：远程采集 CPU / 内存 / 磁盘 / 带宽 / 负载 / 在线时长。
-- 连接状态实时显示、快捷命令。
-- 注意：SSH 能力 = 交互终端 + 非交互执行，**不含端口转发/隧道**（-L）。本项目从未实现过该功能，如在其他渠道见到相反描述，以本 README 为准。
-
-### 6. AI 客户端控制入口（MCP）
-
-`mcp/server.py` 暴露 **31 个工具**，让 Claude / Codex / WorkBuddy 等 AI 客户端能直接：
-
-- 控制代理（启停、切节点、拉订阅、测延迟、看实时连接、开关系统代理）
-- 归序闭环（`audit_network` 网络体检、`restore_network` 一键还原、`reapply_takeover` 漂移归位）
-- 实测路由（`probe_route` 双路对比、`download_proxy` 拿双路入口）
-- 远程管服务器（`ssh_exec`、`server_metrics`、`list_servers`、`select_server`）
-- 一键自检（`doctor`）、查免费模型台账（`list_free_models`）、使用手册（`guide`）
-
-> 这让「AI 需要联网/连服务器时」不再靠猜，而是通过工具拿到真实路况后自主决策。
+>>> 简而言之：**你不需要懂网络。出问题就点「恢复正常网络」。**
 
 ---
 
-## 三、技术栈与协议（最严格档）
+## 二、怎么用
 
-| 层 | 选型 | 理由 |
+| 操作 | 在哪里 | 做什么 |
 |---|---|---|
-| 桌面壳 | **Tauri 2**（Rust 后端 + Vue3 前端） | 体积 2~10MB、空闲内存 30~50MB，适合 24h 常驻的代理工具（Electron 体积/内存是硬伤） |
-| 代理内核 | **mihomo v1.19.29**（外部独立进程调用，一行代码不进工程） | 只做「转发到 VLESS 节点」一件事，协议用别人验证过的成熟实现 |
-| 协议 | **VLESS + Reality + XTLS Vision** | 见下 |
-| SSH | 系统 ssh + expect | 零重依赖取舍，交互 PTY + 命令执行 |
-| 密钥存储 | macOS Keychain | 密码/私钥不落明文 |
+| **开启分流** | 总览页 | 启动内核 + 系统代理指向 127.0.0.1:7891；之后按软件/域名规则决定走服务器还是直连 |
+| **恢复正常网络** | 总览页（任何时候可点） | 停内核、关所有代理和旧版 PAC、清脏地址、修复被写死且不通的 DNS、实际探测上网是否恢复（DNS 解析 + 外网 443） |
+| **哪些软件走代理** | 软件分流页 | 每个 App 设为「走代理」或「直连」；未列出的全部直连 |
+| **哪些网站走代理** | 域名分流页 | 每个域名目标设为「代理」「直连」或某节点；未列出的全部直连 |
+| **换节点 / 订阅 / 延迟** | 云服务器页、MCP | 节点列表、切换、订阅拉取、延迟探测 |
+| **更新** | 设置页 | 检查更新（GitHub 公开发布 / 本地测试通道），Ed25519 验签后安装 |
 
-> 内核用别人的 ≠ 问题出在内核。listener 曾对局域网裸奔，是我们生成的配置缺 `listen:` 字段——对第三方配置语义的理解错误才是根因（实测记录见 docs/设计.md §七）。
+**分流规则**：未命中的流量（国内、内网、本机、没列出的软件）一律直连（`MATCH,DIRECT`）；只有明确列出的软件/域名走代理。另有 7892（无条件直连）和 7893（无条件走节点）两个固定出口给 AI/脚本按需使用，决策权在调用方。
 
-### 协议：为什么说是「最严格」的一档
+---
+
+## 三、状态只有两个
+
+| 状态 | 系统网络 | 内核 |
+|---|---|---|
+| **正常上网（默认）** | 不写代理、不写 PAC、不改 DNS（除非检测到被写死且不通的 DNS，在点「恢复正常网络」或登录自愈时修回自动） | 可停可开，不影响系统 |
+| **分流中** | 系统代理 → 127.0.0.1:7891 | 运行中（规则分流） |
+
+没有「入口模式」「账本」「体检」「漂移巡检」这些层了：状态就是"代理开着没开着"。v0.4.3 的 `entryMode`（off/pac/system）、PAC、账本、网络体检、第三方代理清理、接管确认、漂移归位已在 v0.5.0 全部删除。
+
+**自动兜底（不需要用户操作）**：
+- 退出 / Cmd+Q / SIGTERM / SIGHUP：停内核 + 关系统代理。
+- 看门狗（App 打开时每 15 秒）：系统代理还开着但内核不在了 → 立即恢复正常。
+- 启动自检：上一次强杀/断电留下"入口开着、内核没跑" → 立即恢复正常并提示。
+- 登录自愈 LaunchAgent（`com.magic.agent.selfheal`，`--selfheal`）：关掉残留入口 + 修复被写死且不通的 DNS。**开机后不必先打开 App**。
+- 设置系统代理失败：停内核、关入口、报错，绝不留下半套状态。
+
+---
+
+## 四、AI 控制（MCP）
+
+`mcp/server.py` 暴露 **27 个工具**。状态、开启、关闭、恢复网络全部委托给主程序的 `--cli`（和界面同一套核心实现，不再有第二份 Python 引擎）：
+
+- 状态/开关：`status`、`start_proxy`、`stop_proxy`、`restore_network`（一键恢复正常网络）
+- 分流：`list_apps`、`set_app_mode`、`list_domain_rules`、`add_domain_rule`、`remove_domain_rule`、`list_nodes`、`switch_node`、`test_node_delay`、`node_health`、`fetch_subscription`
+- 连通性：`check_network`、`download_proxy`、`probe_route`、`list_connections`
+- 自检/更新：`doctor`、`check_update`、`apply_update`、`list_free_models`、`guide`
+- 云服务器：`list_servers`、`select_server`、`server_metrics`、`ssh_exec`
+
+HTTP 桥（`/extension`）需要 Bearer token，且拒绝跨站 Origin；原生客户端（无 Origin）兼容。安装向导见 `mcp/README.md`。
+
+**给 AI 的约定**：用户说"上不了网/网络坏了"时，先调 `restore_network`，它会关代理、修 DNS、并实际测试联网结果，返回人话结论；不要自行改系统设置。
+
+---
+
+## 五、技术栈
+
+| 层 | 选型 |
+|---|---|
+| 桌面壳 | Tauri 2（Rust + Vue 3） |
+| 代理内核 | mihomo（外部独立进程，用户态，无需 root） |
+| 协议 | VLESS + Reality + XTLS Vision（配置解析） |
+| SSH | 系统 ssh + expect（密码/私钥存 macOS Keychain，不落盘） |
+| 更新 | Tauri updater（Ed25519 签名，GitHub Release） |
+
+**安全默认**：内核端口全部 127.0.0.1；控制 API 有 secret；`mihomo.yaml` 0600；日志 0600；系统代理修改逐服务写后读回对账，失败自动恢复。
+
+---
+
+## 六、已知边界（如实说明）
+
+- macOS 没有"按软件设置系统代理"的接口。本软件是靠**系统代理 + 内核规则**实现分流的：开启后所有遵守系统代理的流量会先进入本机内核，再由规则放行直连或走节点。"其他流量直连"是内核规则保证的。不遵守系统代理的软件（部分游戏/命令行工具）不受管。
+- 不提供 TUN / 虚拟网卡 / 透明代理，不需要 root 权限，也不会修改系统 DNS 为公共 DNS（只有检测到手工写死且不通时才改回自动）。
+- 只支持 macOS（arm64）。
+- 按软件分流只在开启分流时生效；关闭后一切直连。
+- 不杀第三方代理进程，不清理其他软件的设置；`entry_active` 只认本程序端口 7891 或旧版本地 PAC（18080/18090）。
+
+---
+
+## 七、目录
 
 ```
-type: vless
-encryption: none          # VLESS 本身已内建认证，无需二次加密
-security: reality         # Reality：无证书、无域名、握手即伪装成正常 TLS 流量
-flow: xtls-rprx-vision    # XTLS Vision：流量特征伪装，抗主动探测
-client-fingerprint: chrome # 指纹伪装成 Chrome 浏览器
+src-tauri/src/
+  core.rs           核心状态机：start / stop / recover / status / 规则生成（GUI、CLI、MCP 共用）
+  lib.rs            轻量 Tauri 命令薄壳（配置、SSH、状态）
+  system_proxy.rs   系统代理读写 + 对账 + 清脏地址
+  dns_guard.rs      DNS 体检 + 修复 + 外网连通验证
+  mihomo.rs         内核进程与配置生成
+  apps.rs           本机 App 扫描与进程规则
+  config.rs         配置读写（含清空保护）
+  ssh.rs keychain.rs 云服务器 SSH
+  updater.rs        自更新
+  main.rs           入口（GUI / --cli / --selfheal / --dns-check / --repair-dns / --proxy-status）
+ui/src/             Vue 3 界面（总览、实时连接、软件分流、域名分流、云服务器、仪表盘、控制台、设置）
+mcp/server.py       MCP 适配层（27 工具；核心委托 --cli）
 ```
 
-配套的隐私加固：
-
-- **DNS 全加密**：国内 DoH（阿里/腾讯）、境外 DoT（8.8.8.8 / 1.1.1.1），本机不发起任何明文 DNS 查询。
-- **配置文件收紧 `0600`**：`mihomo.yaml` 内含节点 UUID、Reality 公钥、控制 API secret，权限 0600 防止本机其他用户读取。
-- **日志同样 `0600`**：root 启动路径强制 `umask 077` 并对存量日志收权（2026-09-23 修复），全机连接记录不再世界可读。
-- **所有监听端口钉死回环**：mixed-port 与两条 listener 全部 `127.0.0.1`，单测锁死（2026-09-23 修复）。
-- **控制 API 带 secret**：`external-controller` 只监听 `127.0.0.1:19091`，且必须带鉴权 secret。
-- **密钥走 Keychain**：SSH 密码/私钥存 macOS Keychain，值经 stdin 传递不进进程 argv。
-
----
-
-## 四、开发
+## 八、开发与发布
 
 ```bash
-cd ui && pnpm install        # 前端依赖
-pnpm dev                     # 终端 1：Vite dev server
-cargo tauri dev              # 终端 2：Tauri 应用（在 src-tauri 目录）
+cd src-tauri && cargo test --offline      # Rust 单测
+python3 -m pytest tests/test_regressions.py -q
+cd ui && pnpm build
+cd src-tauri && cargo tauri build
+./scripts/release.sh 0.5.0                # 构建 + 签名 + 更新 feed
 ```
 
-## 五、构建 .app（唯一正确方式）
-
-```bash
-bash scripts/release.sh <版本号>            # 本地测试通道
-bash scripts/release.sh <版本号> --publish  # 同时发布 GitHub Release
-```
-
-禁止手工 `cp` 覆盖 `/Applications`（铁律，见 CONTRACT.md）。产物与 feed 细节见 docs/code-wiki/05。
-
-## 六、自检
-
-```bash
-cd src-tauri && cargo test                  # Rust 单元测试（含配置真校验）
-python3 scripts/check_parity.py             # 双引擎规则一致性
-python3 -m pytest tests/test_regressions.py # Python 侧回归
-cargo run --bin magic_probe                 # 起 8 秒停，验证 mihomo 可用
-```
-
----
-
-## 七、目录结构
-
-```
-ui/             Vue3 前端（Vite + xterm.js）
-mcp/            Python MCP server（server.py，AI 控制入口，31 个工具）
-scripts/        部署/守护/自检脚本（mcp 守护、mihomo 控制、订阅解析、发版）
-docs/           设计、重构计划、免费模型调研、code-wiki
-src-tauri/      Rust 后端（Tauri 2）
-  src/
-    lib.rs          Tauri command 注册、冲突检测、代理启停
-    mihomo.rs       mihomo 配置生成与进程管理
-    apps.rs         macOS App 扫描与分类
-    ssh.rs          SSH 会话（系统 ssh + expect / key）
-    keychain.rs     macOS Keychain 封装（密码/私钥安全存储）
-    config.rs       配置持久化、VLESS/VMess/Trojan 订阅解析、entryMode
-    system_proxy.rs 系统入口（PAC/全局代理）读写、逐服务对账、脏值复位
-    pac.rs          PAC 白名单生成 + 本地 PAC 服务（v0.4.2）
-    dns_guard.rs    DNS 健康体检与"改回 DHCP"修复（v0.4.2）
-    ledger.rs       接管账本（先记账后动手、还原）
-    auditor.rs      只读网络体检
-    updater.rs      双通道更新（local/github）
-  resources/
-    bin/mihomo      代理内核
-    geo/            geoip/geosite 数据
-```
-
----
-
-## 八、分流模型
-
-**三层漏斗规则引擎**（mihomo 规则首条命中生效，顺序即优先级）：
-
-1. **进程级（谁进隧道）**：防卷优先——节点服务器自身流量永远直连（`IP-CIDR,<server>/32,DIRECT,no-resolve`）
-2. **域名级（去了哪）**：显式域名规则（target 支持 `direct`/`proxy`/节点名）→ 国内清单直连（`GEOSITE,cn` + `GEOIP,CN`）
-3. **节点级（谁来送）**：进程规则把该软件剩余流量交给指定节点（`PROCESS-PATH-REGEX`），最后 `MATCH,DIRECT` 兜底
-
-**统一本地端口：7891**。所有需要显式指定出站代理的外部程序都应指向此端口，流量进入 mihomo 后仍按域名级分流裁决。
-
----
-
-## 九、已知边界（诚实说明）
-
-- macOS 上「强制某软件 100% 走/绕代理」做不到绝对，系统代理只对遵守系统代理的软件生效；部分游戏/命令行工具需要额外手段。
-- 「一键归序」闭环（体检审计 → 接管记账 → 对账不达标自动回滚 → 一键还原 → 漂移巡检）已在 v0.3.0（P1-1~P1-4）交付；异常退出残留由启动自检兜底恢复直连。五场景人工验收（P1-5）为发布前最后一步，清单见 docs/重构计划.md。
-- 系统代理设置为**逐服务读回对账**（v0.2.11 起）：部分网络服务没设上时如实点名（UI 黄色提示 + 日志），不再"任一成功即报成功"。
-- 崩溃自愈：v0.2.11 起 App 启动时检测"系统代理指向死端口"；v0.4.2 起增加登录自愈 LaunchAgent（内核不在但 PAC/代理还在 → 自动清除）；v0.4.2 起启动时先做 DNS 体检（DNS 解析不了时拒绝在 pac/system 模式下接管）。
-- 流量入口默认 `off`（v0.4.3）：默认不改任何系统网络设置；`pac` 白名单来自「域名分流」规则，无内置默认名单；`system` 全局代理才支持「按软件分流」。
-- `pac`/`system` 模式仍为单点：内核崩溃后入口失效由登录自愈（App 下次启动/登录时）兜底，不是毫秒级。
-- 未做 Developer ID 签名与公证（ad-hoc），Gatekeeper 会拦，首次打开需右键放行；补签在重构 P0-5。
-- `pac` 白名单为空时拒绝下发 PAC（不会偷偷代理默认站点）；需先在「域名分流」配置目标非"直连"的规则。
-- 「按软件分流」依赖 mihomo 的 `PROCESS-PATH-REGEX`，只在 `system`（全局代理）模式下对所有流量生效；`pac` 模式下只有白名单域名会进入内核。
-- 当前仅支持 macOS。
-
----
-
-## 十、安全与隐私
-
-- 所有敏感信息（真实 IP、VLESS 凭据、用户名）在仓库中均已脱敏为占位值。
-- 本地配置存 `~/Library/Application Support/magic-agent/`（config.json 0600、runtime 日志 0600），不上传任何云端。
-- 详细设计见 `docs/设计.md`；重构路线见 `docs/重构计划.md`；架构红线见 `CONTRACT.md`；版本历史见 `HISTORY.md`。
-- 开源/私密资产边界见 [`OPEN_SOURCE_INVENTORY.md`](./OPEN_SOURCE_INVENTORY.md)。
-
----
-
-## 十一、开源协议
-
-本项目自研代码以 **MIT License** 发布，详见根目录 [`LICENSE`](./LICENSE)。
-
-**为什么选 MIT**：本项目定位是「工具型桌面软件」，希望别人能自由使用、学习、修改、二次开发，
-MIT 是最简洁、限制最少、兼容性最好的选择，也便于与上下游生态（Tauri / Vue 等均为 MIT）保持一致。
-
-### 协议兼容性说明
-
-| 依赖 | 许可证 | 与本项目 MIT 的关系 |
-|---|---|---|
-| mihomo（代理内核） | **GPL-3.0** + 附加命名条款 | ⚠️ **以独立进程方式调用，不做源码链接**，因此不传染本项目代码；但分发其二进制时须随附 GPL-3.0 许可证。其附加条款要求下游项目名不含 "mihomo" 字样（本项目已满足） |
-| geoip / geosite / ASN 数据 | **GPL-3.0**（含 MaxMind 数据条款） | 作为**数据文件**随包分发，非代码链接；MaxMind GeoLite2 部分另受其 EULA 约束 |
-| Tauri 系 | **Apache-2.0 OR MIT**（双许可） | ✅ 本项目选 MIT 分支，完全兼容 |
-| Vue / Vite / xterm 等 | MIT | ✅ 完全兼容 |
-| XTLS/REALITY | MPL-2.0 | ✅ 仅采用协议设计，未复制源码 |
-| MCP 规范 | Apache-2.0 / CC-BY-4.0 / MIT（过渡态） | ✅ 仅实现协议，未复制代码或文档 |
-
----
-
-## 十二、致谢（站在巨人的肩膀上）
-
-本软件不是从零造轮子，而是把优秀开源项目组装成解决具体问题的工具。特别感谢：
-
-- **[mihomo](https://github.com/MetaCubeX/mihomo)**（MetaCubeX）—— 稳定强大的代理内核，本项目只写「配置生成 + 进程管理」，把转发交给久经考验的实现
-- **[Tauri](https://tauri.app/)**（Tauri Apps）—— 让 Rust + WebView 的轻量桌面应用成为可能
-- **[Vue.js](https://vuejs.org/)** / **[Vite](https://vitejs.dev/)** —— 前端框架与构建工具
-- **[xterm.js](https://xtermjs.dev/)** —— 内置 SSH 终端的终端模拟器
-- **[MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)** / **[v2fly/domain-list-community](https://github.com/v2fly/domain-list-community)** —— 国内域名与 IP 清单
-- **[XTLS / REALITY](https://github.com/XTLS/REALITY)** —— VLESS + Reality 协议方案
-- **[Model Context Protocol](https://modelcontextprotocol.io/)**（Anthropic）—— 让 AI 客户端能标准化地控制本软件
-
-完整清单与许可证见 [`THIRD_PARTY.md`](./THIRD_PARTY.md)。
+版本号三处同步：`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`ui/package.json`。
+更新 feed：GitHub Release 的 `latest.json` + `magic-agent_<version>_aarch64.app.tar.gz(.sig)`。

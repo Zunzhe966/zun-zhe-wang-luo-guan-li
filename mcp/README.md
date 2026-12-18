@@ -1,95 +1,45 @@
 # 网络管理 MCP Server
 
-让 AI 助手（Claude Desktop / Codex / WorkBuddy 等）直接控制网络管理。
+让 AI 助手（Claude Desktop / Codex / WorkBuddy 等）帮不懂电脑的人管理网络：查看状态、开启/关闭分流、一键恢复正常网络、管理软件/域名规则和云服务器。
 
 ## 是什么
 
-MCP（Model Context Protocol）是 AI 客户端与外部工具之间的标准协议。
-本 server 通过 stdio 与 AI 客户端通信，暴露 **30 个工具**（数量以 `TOOLS` 数组为准），AI 可以：
+- MCP 协议服务器（stdio；可选 HTTP 桥 19092）。
+- 暴露 **27 个工具**（以 `TOOLS` 数组为准）。
+- **核心动作（status / start_proxy / stop_proxy / restore_network）直接调用主程序的 `--cli`**，与桌面界面使用同一套 Rust 核心实现；本文件只做协议适配与参数校验。
+- 默认状态是「正常上网」；只有 `start_proxy` 才会把系统代理指向 127.0.0.1:7891。
+- 用户说"上不了网"时，AI 应先调用 `restore_network`：关所有代理/PAC、修复被写死且不通的 DNS、实际探测联网结果并返回人话结论。
 
-- 查看代理状态、启动/停止代理
-- 列出节点、切换节点、测试节点延迟
-- 列出软件分流、设置某 App 走代理/直连
-- 添加/删除域名分流规则
-- 拉取 VLESS 订阅
-- 测试国内外网络连通性
-- 双路探测（直连 vs 代理对比延迟/吞吐，用于路由决策）
-- 云服务器远程管理（采集 CPU/内存/磁盘/负载指标、非交互式执行命令）
-- 开关系统代理、切换激活服务器
+## 主要工具
 
-> 注意：本 server 的 SSH 能力 = 交互执行命令与指标采集，**不含端口转发/隧道**。
+| 工具 | 说明 |
+|---|---|
+| `status` | 是否分流、系统代理状态、节点/当前节点、DNS 状态 |
+| `start_proxy` | 开启分流（系统代理 → 127.0.0.1:7891，按规则决定直连/节点） |
+| `stop_proxy` | 关闭分流 |
+| `restore_network` | **一键恢复正常网络**（停内核 + 清代理/PAC + 修 DNS + 真实连通验证） |
+| `list_nodes` / `switch_node` / `test_node_delay` / `node_health` / `fetch_subscription` | 节点与订阅 |
+| `list_apps` / `set_app_mode` / `list_domain_rules` / `add_domain_rule` / `remove_domain_rule` | 软件/域名分流 |
+| `check_network` / `download_proxy` / `probe_route` / `list_connections` | 连通性、双路出口（7892/7893）、实时连接 |
+| `doctor` / `check_update` / `apply_update` / `list_free_models` / `guide` | 自检、更新、台账、手册 |
+| `list_servers` / `select_server` / `server_metrics` / `ssh_exec` | 云服务器（非交互命令，无隧道/端口转发） |
 
-## 工具清单
+已删除：`set_system_proxy`、`audit_network`、`remove_privileged_helper`、`reapply_takeover`。
 
-| 工具 | 参数 | 说明 |
-|---|---|---|
-| status | - | 查看代理状态 |
-| start_proxy | - | 启动代理（TUN，需管理员授权） |
-| stop_proxy | - | 停止代理 |
-| list_nodes | - | 列出节点 |
-| switch_node | {name} | 切换当前节点（API 秒切，不重启） |
-| test_node_delay | {name} | 测试节点延迟 ms |
-| list_apps | - | 列出软件分流配置 |
-| set_app_mode | {id, mode} | 设置 App 走 proxy/direct |
-| list_domain_rules | - | 列出域名分流规则 |
-| add_domain_rule | {domain, target} | 添加域名规则（target=proxy/direct） |
-| remove_domain_rule | {domain} | 删除域名规则 |
-| fetch_subscription | {url} | 从订阅 URL 拉取 VLESS 节点 |
-| check_network | - | 测试百度直连 + Google 走代理 |
-| list_free_models | - | 列出可用的 OpenRouter 免费模型 |
-| list_connections | {limit} | 列出当前 mihomo 活动连接 |
-| node_health | - | 汇总各节点健康/延迟 |
-| download_proxy | {url} | 返回两条路入口（7892 直连 / 7893 节点），由 AI 决定走哪条 |
-| doctor | - | 全链路自检（依赖/端口/配置） |
-| audit_network | - | 网络体检（只读）：第三方代理/端口占用/死端口残留/路由/DNS/PAC/未结账本 |
-| restore_network | - | 一键还原：停内核 + 按接管账本逐服务回放系统代理原值（P1-4） |
-| reapply_takeover | - | 漂移归位：接管期间系统代理被外部改动后重新设回接管端口（P1-4） |
-| install_privileged_helper | - | 安装/校验特权 helper |
-| probe_route | {url} | 双路探测：直连 vs 代理的延迟/吞吐对比 |
-| server_metrics | - | 采集激活云服务器的 CPU/内存/磁盘/负载/网络 |
-| list_servers | - | 列出已保存的云服务器，标出激活的一台 |
-| select_server | {id} | 切换激活服务器（server_metrics/ssh_exec 作用目标随之变） |
-| ssh_exec | {command} | 在激活云服务器上非交互式执行命令 |
-| check_update | - | 只读检查新版本（安装需在 App 设置页操作） |
-| set_system_proxy | {enabled} | 开关 macOS 系统代理（指向 7891） |
-| guide | - | 输出帮助/使用说明 |
-
-## 配置到 AI 客户端
-
-### Claude Desktop
-
-编辑 `~/Library/Application Support/Claude/claude_desktop_config.json`：
-
-```json
-{
-  "mcpServers": {
-    "magic-agent": {
-      "command": "python3",
-      "args": ["/绝对路径/网络管理/mcp/server.py"]
-    }
-  }
-}
-```
-
-> 把 `/绝对路径/网络管理` 替换为你本地 clone 下来的项目路径（如 `/Users/你的用户名/Desktop/网络管理`）。
-
-### Codex / WorkBuddy
-
-在对应 MCP 配置中注册同一命令即可：
-
-```
-command: python3
-args: /绝对路径/网络管理/mcp/server.py
-```
-
-## 直接测试
+## 运行
 
 ```bash
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 mcp/server.py
+# stdio（给 MCP 客户端配置 command = python3, args = [".../mcp/server.py"]）
+python3 mcp/server.py
+
+# 可选 HTTP 桥
+python3 mcp/server.py --http 19092
 ```
 
-## 注意
+二进制定位顺序：`MAGIC_AGENT_BIN` 环境变量 → `/Applications/尊者网络管理.app/Contents/MacOS/magic-agent` → 项目 `src-tauri/target/{release,debug}/magic-agent`。找不到时工具会返回明确错误。
 
-- server 依赖：系统 curl、base64、mihomo external-controller（127.0.0.1:19091）
-- 启动/停止代理需要 macOS 管理员授权（osascript 弹框）
-- 切换节点、修改分流/域名规则走 mihomo PATCH /configs 热更新，不弹框
+## 安全
+
+- HTTP 桥 `/extension` 需要 Bearer token，且拒绝跨站 Origin；`/health` 与无 Origin 的原生客户端兼容。
+- token 存放在 `~/Library/Application Support/magic-agent/http-bridge.token`（0600）。
+- 本 server 不修改系统网络设置，一切系统级动作都由主程序 `--cli` 完成。

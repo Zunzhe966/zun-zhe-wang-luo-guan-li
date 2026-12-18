@@ -96,8 +96,6 @@ pub struct AppConfig {
     #[serde(alias = "selected_node")]
     pub selected_node: Option<String>,
     pub apps: Vec<AppSetting>,
-    #[serde(default, alias = "system_proxy")]
-    pub system_proxy: bool,
     #[serde(alias = "auto_global")]
     pub auto_global: String,
     #[serde(default, alias = "subscription_url")]
@@ -130,24 +128,8 @@ pub struct AppConfig {
     pub ssh_password: Option<String>,
     #[serde(alias = "ssh_private_key")]
     pub ssh_private_key: Option<String>,
-    /// P1-3 确认模式：启动代理前先列示网络混乱源，用户过目后才执行接管。
-    /// false（默认）= 快速模式，沿用直接接管行为。
-    #[serde(default, alias = "confirm_takeover")]
-    pub confirm_takeover: bool,
-    /// P2-1 双引擎停用仲裁（v0.4.1）：MCP 侧 stop_proxy / restore_network 会把此标记
-    /// 置 true 落盘（App 内存 should_run 改不了），App 看门狗读到此标记 = 用户/AI
-    /// 明确要停，绝不 30 秒内自动复活内核。start_proxy（含已运行分支）置回 false。
-    #[serde(default, alias = "user_stopped")]
-    pub user_stopped: bool,
-    /// v0.4.3 流量入口模式（默认 off = 完全不改系统网络设置）：
-    ///   "off"    —— 只跑内核、提供本地端口（7892 无条件直连 / 7893 无条件代理 / 7891 按规则），
-    ///               不写任何系统代理/PAC/DNS —— 断电、卸载、崩溃都不影响上网；
-    ///   "pac"    —— 白名单 PAC：只有「域名分流」里 target≠直连 的域名才进 127.0.0.1:7891，
-    ///               其余物理直连；代理不可用时客户端自动回退 DIRECT（fail-open）；
-    ///   "system" —— 传统全局系统代理指向 127.0.0.1:7891（「按软件分流」依赖它，慎用）。
-    #[serde(default)]
-    pub entry_mode: String,
 }
+
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -156,14 +138,12 @@ impl Default for AppConfig {
             nodes: vec![],
             selected_node: None,
             apps: vec![],
-            system_proxy: true,
             auto_global: "auto".to_string(),
             subscription_url: None,
             servers: vec![],
             active_server_id: None,
             domain_rules: vec![],
             api_secret: None,
-            user_stopped: false,
             // 缺省 GitHub 通道：开源版面向真实用户
             update_channel: Some("github".to_string()),
             ssh_host: None,
@@ -172,28 +152,11 @@ impl Default for AppConfig {
             ssh_auth: Some("password".to_string()),
             ssh_password: None,
             ssh_private_key: None,
-            confirm_takeover: false,
-            // v0.4.3：默认不改系统网络设置（用户明确要求"分流不用的别搞它"）
-            entry_mode: "off".to_string(),
         }
     }
 }
 
-/// 把任意输入规整为合法入口模式；未知值一律回落到最安全的 "off"。
-pub fn normalize_entry_mode(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "pac" | "whitelist" | "whitelist-pac" => "pac",
-        "system" | "global" | "system-proxy" => "system",
-        _ => "off",
-    }
-}
-
 impl AppConfig {
-    /// 规整后的入口模式（"off" / "pac" / "system"）
-    pub fn entry_mode(&self) -> &'static str {
-        normalize_entry_mode(&self.entry_mode)
-    }
-
     /// 当前激活的 SSH 服务器（优先 active_server_id，其次 servers 首项和旧字段）
     pub fn active_server(&self) -> Option<ServerInfo> {
         if let Some(id) = &self.active_server_id {
@@ -974,8 +937,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
         normalize_keys_to_camel(&mut value);
         let cfg: AppConfig = serde_json::from_value(value).expect("应能解析含重复键的配置");
-        // 重复键取最后一个值：system_proxy=false 在 systemProxy=true 之后
-        assert_eq!(cfg.system_proxy, false);
+        // 重复键取最后一个值：update_channel=local 在 updateChannel 之前/之后都要能解析
         assert_eq!(cfg.update_channel.as_deref(), Some("local"));
         assert_eq!(cfg.auto_global, "auto");
     }
@@ -1301,19 +1263,4 @@ trojan://pass-x@198.51.100.2:8443#节点C";
         assert_eq!(s.user, "admin");
     }
 
-    #[test]
-    fn entry_mode_defaults_to_off_and_unknowns_fall_back_safely() {
-        // v0.4.3：默认绝不改系统网络设置
-        assert_eq!(AppConfig::default().entry_mode(), "off");
-        assert_eq!(normalize_entry_mode(""), "off");
-        assert_eq!(normalize_entry_mode("  OFF "), "off");
-        assert_eq!(normalize_entry_mode("bogus"), "off");
-        assert_eq!(normalize_entry_mode("pac"), "pac");
-        assert_eq!(normalize_entry_mode("whitelist"), "pac");
-        assert_eq!(normalize_entry_mode("system"), "system");
-        assert_eq!(normalize_entry_mode("global"), "system");
-        // 旧配置没有 entryMode 字段 → serde default 必须是 off（不能默认成 system）
-        let legacy: AppConfig = serde_json::from_str(r#"{"nodes":[],"apps":[],"autoGlobal":"auto"}"#).unwrap();
-        assert_eq!(legacy.entry_mode(), "off");
-    }
 }

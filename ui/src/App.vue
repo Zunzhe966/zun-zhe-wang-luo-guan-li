@@ -23,7 +23,7 @@
       </div>
     </aside>
     <main class="main">
-      <Dashboard v-if="view === 'dashboard'" :status="status" :config="config" :proxy-busy="proxyBusy" :proxy-error="proxyError" :dns="dns" :dns-busy="dnsBusy" @start="startProxy" @stop="stopProxy" @toggle-system-proxy="toggleSystemProxy" @check-dns="checkDns" @repair-dns="repairDns" @nav="view = $event" />
+      <Dashboard v-if="view === 'dashboard'" :status="status" :config="config" :proxy-busy="proxyBusy" :proxy-error="proxyError" :dns="dns" :dns-busy="dnsBusy" @start="startProxy" @recover="recoverNetwork" @check-dns="checkDns" @repair-dns="repairDns" @nav="view = $event" />
       <AppsView v-else-if="view === 'apps'" :apps="apps" :nodes="config?.nodes || []" @change="applyApps" @refresh="refreshApps" />
       <ServersView v-else-if="view === 'servers'" :config="config" @update="saveConfig" @select-server="selectSshServer" @delete-server="deleteSshServer" @nav="view = 'ssh'" />
       <ServerDashboard v-else-if="view === 'server-dashboard'" :config="config" @goto-servers="view = 'servers'" />
@@ -37,7 +37,6 @@
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
-import { ask } from '@tauri-apps/plugin-dialog';
 import { toast } from './toast.js';
 
 import Dashboard from './components/Dashboard.vue';
@@ -106,50 +105,35 @@ async function refreshApps() {
 }
 async function startProxy() {
   if (proxyBusy.value) return;
-  // P1-3 确认模式：开关开启时，先跑【只读】归序前体检，把"接下来要动什么"
-  // 列给用户过目，确认后才真正接管（记账+清理+启动）。关闭时沿用快速模式。
-  if (config.value?.confirmTakeover) {
-    try {
-      const plan = await invoke('takeover_plan');
-      if (plan.hasSources) {
-        const lines = plan.foreign.map((f) => `• 将关闭：${f}`).join('\n');
-        const stale = plan.staleProxy ? '\n• 将清理：系统代理残留（指向已停止的端口）' : '';
-        const ok = await ask(
-          `检测到以下网络混乱源，启动代理将接管并清理它们：\n${lines}${stale}\n\n体检结论：${plan.summary}\n\n注意：被关闭的第三方代理进程不会自动复活（系统代理设置会记账、失败时自动还原）。确认继续？`,
-          { title: '接管确认', kind: 'warning' },
-        );
-        if (!ok) return;
-      }
-    } catch (e) {
-      // 体检失败不拦启动（它是辅助信息），但必须让用户知道没体检成
-      toast('接管前体检失败：' + e + '（将直接启动）', 'warn');
-    }
-  }
   proxyBusy.value = true;
   proxyError.value = '';
   try {
     await invoke('start_proxy');
     await refresh();
+    toast('已开启分流', 'success');
   } catch (e) {
-    proxyError.value = '启动失败：' + String(e);
+    proxyError.value = '开启失败：' + String(e);
     console.error('start proxy failed', e);
   } finally {
     proxyBusy.value = false;
   }
 }
-async function stopProxy() {
+// v0.5.0：恢复正常网络 —— 任何时候可点；关代理、清 PAC、修 DNS，并真实探测能否上网。
+async function recoverNetwork() {
   if (proxyBusy.value) return;
   proxyBusy.value = true;
   proxyError.value = '';
   try {
-    await invoke('stop_proxy');
-    await refresh();
+    const msg = await invoke('recover_network');
+    toast(msg, 'success');
   } catch (e) {
-    proxyError.value = '停止失败：' + String(e);
-    console.error('stop proxy failed', e);
+    proxyError.value = '恢复失败：' + String(e);
+    console.error('recover network failed', e);
   } finally {
     proxyBusy.value = false;
   }
+  await refresh();
+  await checkDns();
 }
 async function checkDns() {
   if (dnsBusy.value) return;
@@ -179,23 +163,6 @@ async function repairDns() {
   await refresh();
 }
 
-async function toggleSystemProxy(enabled) {
-  try {
-    const r = await invoke('set_system_proxy', { enabled });
-    // P1-A：系统代理是接管期唯一流量入口——内核在跑时手动关闭 = 引擎空转，如实提醒
-    if (!enabled && status.value?.proxyRunning) {
-      toast('已关闭分流入口：代理内核仍在运行，但系统不再把任何域名交给它（实时连接将为空，全部流量直连）。重新点「启动代理」即可恢复接管。', 'warn');
-    }
-    // P0-1：部分服务未达标时如实提示，不再默认"成功"
-    if (r && r.allOk === false && r.mismatched && r.mismatched.length) {
-      toast(`系统代理${enabled ? '开启' : '关闭'}不完全：${r.mismatched.join('、')} 未生效，请检查这些网络的服务设置`, 'warn');
-    }
-  } catch (e) {
-    proxyError.value = (enabled ? '开启' : '关闭') + '系统代理失败：' + String(e);
-    console.error('toggle system proxy failed', e);
-  }
-  await refresh();
-}
 async function applyApps(list) {
   if (!config.value) return;
   // 只把"用户明确设为代理"的软件标记为已确认；直连的保持原有 confirmed 状态，
@@ -273,24 +240,9 @@ onMounted(async () => {
   // v0.4.2：先做 DNS 体检——DNS 坏了就谈不上网，更不能"自动接管"把故障叠起来。
   await checkDns();
 
-  // 自动启动代理：无论之前状态如何，打开 App 就把内核启动好。
-  // v0.4.3：入口模式 off（默认）只启动内核/端口，不改系统网络设置，也不被 DNS 体检拦。
-  const mode = String(config.value?.entryMode || 'off').toLowerCase();
-  if (mode !== 'off' && dns.value && dns.value.ok === false) {
-    // 只有会下发系统入口（pac/system）时才拦：把"DNS 坏 + 入口指死"叠加起来才是灾难
-    proxyError.value =
-      'DNS 解析异常，已跳过自动接管：' + dns.value.note +
-      (dns.value.manualServices?.length ? '（把 ' + dns.value.manualServices.join('、') + ' 的 DNS 改回「自动获取」，或点上方「修复 DNS」）' : '');
-    console.warn('[App] DNS 异常，跳过自动启动');
-  } else if (!status.value?.proxyRunning) {
-    console.log('[App] 内核未运行，自动启动...');
-    await startProxy();
-  } else if (mode !== 'off' && !status.value?.systemProxy) {
-    // 代理在跑但系统入口没开（如 App 重启后），立即补开（仅 pac/system 模式）
-    console.log('[App] 内核在跑但入口未开，自动开启...');
-    await toggleSystemProxy(true);
-  }
-  
+  // v0.5.0：打开 App 只做只读检查 —— 绝不自动开启代理、不自动改系统网络。
+  // 如果上次异常退出留下"内核不在但系统代理还开着"，后端会在启动时自动恢复正常并提示。
+
   // App 扫描放后台异步跑，不阻塞首屏
   refreshApps();
   // 定时器只做轻量状态轮询；只有停留在软件分流页时才刷新 App 运行状态

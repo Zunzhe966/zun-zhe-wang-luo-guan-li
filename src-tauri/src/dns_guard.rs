@@ -139,6 +139,60 @@ pub fn system_resolve_ok(host: &str, budget_ms: u64) -> bool {
     rx.recv_timeout(Duration::from_millis(budget_ms)).unwrap_or(false)
 }
 
+/// 从 `scutil --dns` 输出提取 resolver #1 的 nameserver（系统默认出口）。
+/// 只取第一段 resolver，忽略后续分流 resolver。
+fn parse_dns_nameservers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_first = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("resolver #") {
+            if l == "resolver #1" {
+                in_first = true;
+            } else if in_first {
+                break;
+            }
+        }
+        if in_first {
+            if let Some(rest) = l.strip_prefix("nameserver[") {
+                if let Some(v) = rest.split_once(']') {
+                    let ip = v.1.trim().trim_start_matches(':').trim();
+                    if !ip.is_empty() {
+                        out.push(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 实际连通性验证：能解析且能建立到外网 443 的 TCP 连接。
+/// 用于「恢复正常网络」的最终判定——不信任配置，只看结果。
+pub fn connectivity_ok() -> bool {
+    ["www.baidu.com", "www.apple.com"]
+        .iter()
+        .any(|h| https_ok(h, 3500))
+}
+
+fn https_ok(host: &str, budget_ms: u64) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = host.to_string();
+    std::thread::spawn(move || {
+        let ok = match (h.as_str(), 443u16).to_socket_addrs() {
+            Ok(addrs) => addrs
+                .filter_map(|a| {
+                    std::net::TcpStream::connect_timeout(&a, Duration::from_millis(1500)).ok()
+                })
+                .next()
+                .is_some(),
+            Err(_) => false,
+        };
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(Duration::from_millis(budget_ms)).unwrap_or(false)
+}
+
 /// `scutil --dns` → resolver #1 的服务器清单。解析逻辑与体检卡同源，避免两套口径。
 pub fn current_servers() -> Vec<String> {
     let out = match Command::new(SCUTIL).arg("--dns").output() {
@@ -146,7 +200,7 @@ pub fn current_servers() -> Vec<String> {
         Err(_) => return vec![],
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    crate::auditor::parse_dns_nameservers(&text)
+    parse_dns_nameservers(&text)
 }
 
 /// 列出**被手工写死** DNS 的服务名。

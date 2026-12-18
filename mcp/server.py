@@ -22,9 +22,6 @@ import urllib.request
 import urllib.error
 
 CONFIG_PATH = os.path.expanduser('~/Library/Application Support/magic-agent/config.json')
-RUNTIME_DIR = os.path.expanduser('~/Library/Application Support/magic-agent/runtime')
-# 内核优先用 runtime 常驻副本（App 升级替换 .app 不影响运行中的 mihomo），与 Rust bin_path 逻辑一致
-_MIHOMO_RUNTIME_BIN = RUNTIME_DIR + '/bin/mihomo'
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Server Instructions：给 LLM 的「整机用户手册」。
@@ -66,7 +63,8 @@ SERVER_INSTRUCTIONS = """你是「网络管理」这个本机代理软件的使�
 4. 把下载/请求送进你选定的端口。送进去之后 mihomo 不会再二次判断，你选哪条就是哪条。
 
 ## 注意
-- 代理默认可能未启动，先看 status 或用 start_proxy 启动。
+- 默认是「正常上网」：系统代理关闭，用户电脑和没装这个软件一样。只有 start_proxy 才会开启分流；stop_proxy 关闭分流。
+- 用户说「上不了网 / 网络坏了」时，第一件事是调用 restore_network：它会关掉所有代理、修复被写死且不通的 DNS，并真的探测能否上网，返回人话结论。不要自己去改系统设置。
 - 改动会影响全局（切节点、改域名分流规则），操作前想清楚，改动后可以用 doctor 或 status 确认。"""
 
 
@@ -79,32 +77,67 @@ def _str_arg(args, key, default=''):
     return str(v).strip()
 
 
-def _project_resource_bin():
-    """推导项目内资源内核路径，避免硬编码开发机绝对路径。
-    依次尝试：环境变量 MAGIC_AGENT_RESOURCES -> 项目根 src-tauri/resources -> 打包 .app 的 Resources。"""
-    env = os.environ.get('MAGIC_AGENT_RESOURCES')
-    if env:
-        cand = os.path.join(env, 'bin', 'mihomo')
-        if os.path.exists(cand):
-            return cand
-    # 项目根 = 本脚本 mcp/ 目录的上一级
+def _app_binary():
+    """主程序可执行文件（与 App 同一个二进制，--cli 走同一套核心实现）。"""
+    env = os.environ.get('MAGIC_AGENT_BIN')
+    if env and os.path.isfile(env) and os.access(env, os.X_OK):
+        return env
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cand = os.path.join(root, 'src-tauri', 'resources', 'bin', 'mihomo')
-    if os.path.exists(cand):
-        return cand
-    # 打包 .app：Contents/Resources/bin/mihomo
-    cand = os.path.join(root, '..', '..', 'Resources', 'bin', 'mihomo')
-    if os.path.exists(cand):
-        return cand
-    return cand
+    candidates = [
+        '/Applications/尊者网络管理.app/Contents/MacOS/magic-agent',
+        '/Applications/尊者魔法代理.app/Contents/MacOS/magic-agent',
+        '/Applications/魔法代理.app/Contents/MacOS/magic-agent',
+        os.path.join(root, 'src-tauri', 'target', 'release', 'magic-agent'),
+        os.path.join(root, 'src-tauri', 'target', 'debug', 'magic-agent'),
+    ]
+    for p in candidates:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return ''
 
 
-MIHOMO_BIN = _MIHOMO_RUNTIME_BIN if os.path.exists(_MIHOMO_RUNTIME_BIN) \
-    else _project_resource_bin()
-# pgrep 精确匹配「本 App 特有的 runtime 常驻副本」内核路径。
-# 绝不能用宽泛的 resources/bin/mihomo——FlClash/Clash Verge 等第三方内核
-# 常放在它们自己的 .app/Contents/Resources/ 下，用 resources 关键词会误杀它们。
-MIHOMO_PGREP_PATTERN = 'magic-agent/runtime/bin/mihomo'
+def _run_bin(args, timeout=120):
+    exe = _app_binary()
+    if not exe:
+        return None, '找不到主程序（尊者网络管理.app 未安装？）'
+    try:
+        p = subprocess.run([exe] + args, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return None, str(e)
+    out = (p.stdout or '').strip()
+    try:
+        return json.loads(out), ''
+    except Exception:
+        return None, out or (p.stderr or '').strip() or f'主程序返回码 {p.returncode}'
+
+
+def _cli(*args, timeout=120):
+    """调用核心命令行（一套核心；AI 与界面行为完全一致）。"""
+    data, err = _run_bin(['--cli', *args], timeout=timeout)
+    if data is None:
+        return {'ok': False, 'error': err}
+    return data
+
+
+def _dns_check():
+    data, err = _run_bin(['--dns-check'], timeout=30)
+    if data is None:
+        return {'ok': False, 'servers': [], 'manualServices': [], 'note': err}
+    return data
+
+
+def app_status():
+    data, err = _run_bin(['--cli', 'status'], timeout=30)
+    if data is None:
+        return {'error': err}
+    return data
+
+
+def mihomo_running():
+    st = app_status()
+    return bool(st.get('running')) if 'error' not in st else False
+
+
 API = 'http://127.0.0.1:19091'
 # 本地 HTTP 桥接鉴权令牌。首次启动自动生成并持久化，避免任意网页通过
 # localhost CSRF 直接调用代理控制工具。
@@ -159,9 +192,6 @@ CN_DOMAIN_SUFFIXES = (
 for _k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy'):
     os.environ.pop(_k, None)
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-# 旧特权控制器（v0.4.1 起废弃）：以下常量仅用于 remove_privileged_helper 判断卸载目标是否存在
-CTL_PATH = '/usr/local/lib/magic-agent/mihomo-ctl.sh'
-
 # 保命直连名单：这些目标永远走系统原生路由，绝不进 TUN/代理端口（与 Rust 侧一致）。
 # 尤其 AI 助手访问的中转站——模型请求是超长流式 JSON，被应用层代理"拆-组"会损坏请求体。
 # 保命直连哨兵（P2-9，v0.4.1）：203.0.113.74 属 RFC 5737 TEST-NET-3 文档保留段，
@@ -169,43 +199,6 @@ CTL_PATH = '/usr/local/lib/magic-agent/mihomo-ctl.sh'
 # PROTECTED_DIRECT_DOMAINS 一一对应，双引擎一致）。接入真实 AI 中转站时把真实
 # 出口 IP 替换/追加在此；切勿清空最后一项。
 PROTECTED_DIRECT_DOMAINS = ['203.0.113.74']
-
-
-def remove_privileged_helper():
-    """v0.4.1 安全整改：卸载旧特权控制器（弹一次管理员授权）。
-    删除 /etc/sudoers.d/magic-agent-mihomo 白名单与 /usr/local/lib/magic-agent/mihomo-ctl.sh。
-    背景：sudoers 免密 root 通道 = 系统后门级风险（脚本可被替换即免密 root 任意命令）；
-    内核已用户态化（TUN 关闭、全普通端口），root 通道不再需要。卸载即封死该攻击面。"""
-    script = (
-        'set -e; '
-        'rm -f /etc/sudoers.d/magic-agent-mihomo '
-        '/etc/sudoers.d/magic-agent-mihomo.tmp; '
-        'rm -f /usr/local/lib/magic-agent/mihomo-ctl.sh; '
-        'rmdir /usr/local/lib/magic-agent 2>/dev/null || true'
-    )
-    apple = 'do shell script "%s" with administrator privileges' % (
-        script.replace('\\', '\\\\').replace('"', '\\"'))
-    p = subprocess.run(['/usr/bin/osascript', '-e', apple], capture_output=True, text=True, timeout=120)
-    if p.returncode != 0:
-        err = (p.stderr or '').strip()
-        if 'cancel' in err.lower() or 'user canceled' in err.lower():
-            return {'error': '用户取消了管理员授权，特权控制器未被卸载'}
-        return {'error': f'卸载失败: {err[:150]}'}
-    gone = not os.path.exists(CTL_PATH) and not os.path.exists('/etc/sudoers.d/magic-agent-mihomo')
-    return {'ok': True, 'removed': gone,
-            'message': '特权控制器已卸载（sudoers 白名单与 root 控制脚本已删除），代理内核已完全用户态化'}
-
-
-def rotate_log(path, max_bytes=10 * 1024 * 1024):
-    """日志超 10MB 轮转为 .old（启动前调用，运行中 mihomo 持有 fd 不受影响）"""
-    try:
-        if os.path.exists(path) and os.path.getsize(path) > max_bytes:
-            old = path + '.old'
-            if os.path.exists(old):
-                os.remove(old)
-            os.replace(path, old)
-    except OSError:
-        pass
 
 
 def api_get(path, timeout=5):
@@ -237,382 +230,6 @@ def _add_auth(req):
     s = api_secret()
     if s:
         req.add_header('Authorization', 'Bearer ' + s)
-
-
-def system_proxy_enabled():
-    """系统代理【真实】是否开启（与 Rust 侧 system_proxy.rs::status 一致，读 scutil --proxy）。
-    不要用 config.json 的 systemProxy 字段当真实状态——那只是"上次的意图"，
-    App 重启/外部改动后可能和现实不符。"""
-    try:
-        out = subprocess.run(['/usr/sbin/scutil', '--proxy'],
-                             capture_output=True, text=True, timeout=5).stdout
-        return 'HTTPEnable : 1' in out or 'SOCKSEnable : 1' in out
-    except Exception:
-        return False
-
-
-def _parse_proxy_detail(out):
-    """解析 -get*proxy 真实输出（2026-09-23 实机实测，Darwin 25.6）：
-        Enabled: Yes
-        Server: 127.0.0.1
-        Port: 7891
-        Authenticated Proxy Enabled: 0
-    返回 (enabled, port)。末行 "Authenticated Proxy Enabled" 不得被当成 Enabled 行。"""
-    enabled, port = False, 0
-    for line in out.splitlines():
-        s = line.strip()
-        if s.startswith('Enabled:'):
-            enabled = s.split(':', 1)[1].strip().lower() == 'yes'
-        elif s.startswith('Port:'):
-            try:
-                port = int(s.split(':', 1)[1].strip())
-            except ValueError:
-                port = 0
-    return enabled, port
-
-
-def verify_system_proxy(services, want_port, expect_on):
-    """逐服务读回系统代理真实状态，语义与 Rust 侧 system_proxy.rs::verify_system_proxy 一致：
-    -get*state 系列读命令在真机【不存在】（读写命令集不对称），唯一可靠读法是
-    -getwebproxy/-getsecurewebproxy/-getsocksfirewallproxy。
-    P1-7 口径（v0.4.1）：开关态以 scutil 全局视图为唯一权威（真机实测出现
-    全局 HTTPEnable:0 而服务级 Enabled:Yes 的矛盾态，服务级 Enabled 不可信）。
-    返回的 httpOn/httpsOn/socksOn = 该通道是否【达标】：
-    期望开 → 全局开且服务级端口精确等于 want_port；期望关 → 全局关且服务级
-    端口不等于 want_port（残留指向本程序端口仍点名）。
-    单项读取失败记入 errors，不抛异常。"""
-    global_enabled = system_proxy_enabled()
-    states = []
-    for svc in services:
-        errors = []
-        def _get(flag):
-            try:
-                p = subprocess.run(['/usr/sbin/networksetup', flag, svc],
-                                   capture_output=True, text=True, timeout=10)
-                if p.returncode != 0:
-                    errors.append(f'{flag}: {p.stderr.strip()}')
-                    return False
-                _enabled, port = _parse_proxy_detail(p.stdout)
-                if port != want_port and port != 0:
-                    errors.append(f'{flag}: 指向 127.0.0.1:{port} 而非期望端口 {want_port}')
-                return (global_enabled and port == want_port) if expect_on else (not global_enabled and port != want_port)
-            except Exception as e:
-                errors.append(f'{flag}: {e}')
-                return False
-        states.append({
-            'service': svc,
-            'httpOn': _get('-getwebproxy'),
-            'httpsOn': _get('-getsecurewebproxy'),
-            'socksOn': _get('-getsocksfirewallproxy'),
-            'errors': errors,
-        })
-    return states
-
-
-def list_network_services():
-    """网络服务列表（跳过蓝牙/USB/Thunderbolt 等虚拟口，避免误设）。与 Rust 侧 list_services 一致。"""
-    out = subprocess.run(['/usr/sbin/networksetup', '-listallnetworkservices'],
-                         capture_output=True, text=True, timeout=10).stdout
-    services = []
-    for line in out.splitlines():
-        s = line.strip()
-        if not s or s.startswith('An asterisk'):
-            continue
-        low = s.lower()
-        if any(k in low for k in ('asterisk', 'bluetooth', 'iphone', 'thunderbolt', 'bridge')):
-            continue
-        services.append(s)
-    return services
-
-
-def set_system_proxy(enable, port=7891):
-    """开/关 macOS 系统代理并【逐服务回读对账】（与 Rust 侧 set_system_proxy 一致）。
-    旧实现的 any_ok（任一服务任一命令成功即报成功）是"假账"根源，已废弃：
-    现在设置后逐个 -get* 读回，返回如实的
-    {enabled, allOk, mismatched:[服务名], services:[{service,httpOn,httpsOn,socksOn,errors}]}。
-    部分失败不抛异常（系统代理可能改了半套），由调用方看 allOk/mismatched；
-    仅当没有任何服务可操作时才抛。
-    enable=True 把 HTTP/HTTPS/SOCKS 指向 127.0.0.1:port 并开启；
-    enable=False 只关开关（不动地址，便于快速恢复）。"""
-    services = list_network_services()
-    if not services:
-        raise RuntimeError('未检测到网络服务，无法设置系统代理')
-    port_str = str(port)
-    write_errors = {}
-    for svc in services:
-        if enable:
-            cmds = [['-setwebproxy', svc, '127.0.0.1', port_str],
-                    ['-setsecurewebproxy', svc, '127.0.0.1', port_str],
-                    ['-setsocksfirewallproxy', svc, '127.0.0.1', port_str],
-                    ['-setwebproxystate', svc, 'on'],
-                    ['-setsecurewebproxystate', svc, 'on'],
-                    ['-setsocksfirewallproxystate', svc, 'on']]
-        else:
-            cmds = [['-setwebproxystate', svc, 'off'],
-                    ['-setsecurewebproxystate', svc, 'off'],
-                    ['-setsocksfirewallproxystate', svc, 'off']]
-        for c in cmds:
-            p = subprocess.run(['/usr/sbin/networksetup'] + c, capture_output=True, text=True, timeout=15)
-            if p.returncode != 0:
-                write_errors.setdefault(svc, []).append(f'{c[0]}: {p.stderr.strip()}')
-    states = verify_system_proxy(services, port, enable)
-    # *_On 语义 = 该通道是否达标（判定已封装在 verify 内），直接三与
-    mismatched = []
-    for st in states:
-        if not (st['httpOn'] and st['httpsOn'] and st['socksOn']) or st['errors']:
-            mismatched.append(st['service'])
-    for svc in write_errors:
-        if svc not in mismatched:
-            mismatched.append(svc)
-    all_ok = bool(states) and not write_errors and not mismatched
-    return {'enabled': system_proxy_enabled(), 'allOk': all_ok,
-            'mismatched': mismatched, 'services': states}
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# v0.4.3 流量入口模式（与 Rust config::normalize_entry_mode / lib.rs::apply_entry 同语义）
-#   off    —— 默认：只提供本地端口，不改系统网络设置（不写代理/PAC/DNS）
-#   pac    —— 白名单 PAC（域名规则 target≠direct），失败自动回退直连（fail-open）
-#   system —— 传统全局系统代理指向 127.0.0.1:7891（按软件分流依赖它）
-# ─────────────────────────────────────────────────────────────────────────────
-PAC_PORT = 18090
-_pac_state = {'body': None, 'server': None, 'url': None}
-
-
-def normalize_entry_mode(raw):
-    v = str(raw or '').strip().lower()
-    if v in ('pac', 'whitelist', 'whitelist-pac'):
-        return 'pac'
-    if v in ('system', 'global', 'system-proxy'):
-        return 'system'
-    return 'off'
-
-
-def entry_mode_of(cfg):
-    if not isinstance(cfg, dict):
-        return 'off'
-    return normalize_entry_mode(cfg.get('entryMode', 'off'))
-
-
-def entry_active():
-    """流量入口是否生效：PAC 或全局 HTTP/SOCKS 代理任一开着。
-    与 Rust system_proxy::entry_active 同口径。
-    注意：verify_system_proxy 仍用 system_proxy_enabled()（只认全局三件套），别混用。"""
-    try:
-        out = subprocess.run(['/usr/sbin/scutil', '--proxy'],
-                             capture_output=True, text=True, timeout=5).stdout
-        return ('HTTPEnable : 1' in out or 'SOCKSEnable : 1' in out
-                or 'ProxyAutoConfigEnable : 1' in out)
-    except Exception:
-        return False
-
-
-def sanitize_domain_py(value):
-    """只保留域名合法字符（与 Rust pac::sanitize_domain 同口径），防注入 PAC JS。"""
-    return ''.join(ch for ch in str(value or '').strip().lower()
-                   if ch.isalnum() or ch in '.-_')
-
-
-def proxy_domains_from_config_py(cfg):
-    """白名单 = 域名规则里 target≠direct 且域名合法的项（与 Rust 同口径，无内置默认名单）。"""
-    out = []
-    for rule in (cfg or {}).get('domainRules') or []:
-        if not isinstance(rule, dict):
-            continue
-        if str(rule.get('target', '')).strip() == 'direct':
-            continue
-        d = sanitize_domain_py(rule.get('domain'))
-        if d and '.' in d and d not in out:
-            out.append(d)
-    return out
-
-
-def build_pac_py(proxy_port, domains):
-    arr = ','.join('"%s"' % d for d in domains)
-    return ('// 尊者网络管理 自动生成，请勿手改。\n'
-            '// 命中白名单走代理；连不上代理时自动回退直连（fail-open）。\n'
-            'function FindProxyForURL(url, host) {\n'
-            '  host = host.toLowerCase();\n'
-            '  var white = [' + arr + '];\n'
-            '  for (var i = 0; i < white.length; i++) {\n'
-            '    var d = white[i];\n'
-            '    if (host === d || dnsDomainIs(host, "." + d)) {\n'
-            '      return "PROXY 127.0.0.1:' + str(proxy_port) + '; DIRECT";\n'
-            '    }\n'
-            '  }\n'
-            '  return "DIRECT";\n'
-            '}\n')
-
-
-def ensure_pac_server(body):
-    """在本机回环起 PAC 服务（幂等，内容可热更新）。返回 PAC URL。"""
-    import http.server
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path.startswith('/proxy.pac'):
-                data = (_pac_state.get('body') or '').encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/x-ns-proxy-autoconfig')
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            else:
-                self.send_response(404)
-                self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    if _pac_state.get('server') is not None:
-        _pac_state['body'] = body
-        return _pac_state['url']
-    for port in range(PAC_PORT, PAC_PORT + 10):
-        try:
-            srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
-        except OSError:
-            continue
-        _pac_state.update({'body': body, 'server': srv,
-                           'url': f'http://127.0.0.1:{port}/proxy.pac'})
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        return _pac_state['url']
-    raise RuntimeError('PAC 服务无法绑定本机回环端口')
-
-
-def stop_pac_server():
-    srv = _pac_state.get('server')
-    if srv is not None:
-        try:
-            srv.shutdown()
-            srv.server_close()
-        except Exception:
-            pass
-    _pac_state.update({'body': None, 'server': None, 'url': None})
-
-
-def reset_channel_residue(svc, get_flag, set_flag, state_flag):
-    """关闭一条全局代理通道，并把脏服务器地址复位为 127.0.0.1:0（与 Rust 同语义）。"""
-    try:
-        p = subprocess.run(['/usr/sbin/networksetup', get_flag, svc],
-                           capture_output=True, text=True, timeout=10)
-        server = ''
-        if p.returncode == 0:
-            for line in p.stdout.splitlines():
-                t = line.strip()
-                if t.startswith('Server:'):
-                    server = t.split(':', 1)[1].strip()
-        if server and server != '127.0.0.1':
-            subprocess.run(['/usr/sbin/networksetup', set_flag, svc, '127.0.0.1', '0'],
-                           capture_output=True, text=True, timeout=15)
-    except Exception:
-        pass
-    try:
-        subprocess.run(['/usr/sbin/networksetup', state_flag, svc, 'off'],
-                       capture_output=True, text=True, timeout=15)
-    except Exception:
-        pass
-
-
-def _read_autoproxy(svc):
-    try:
-        p = subprocess.run(['/usr/sbin/networksetup', '-getautoproxyurl', svc],
-                           capture_output=True, text=True, timeout=10)
-    except Exception:
-        return False, ''
-    enabled, url = False, ''
-    if p.returncode != 0:
-        return enabled, url
-    for line in p.stdout.splitlines():
-        t = line.strip()
-        if t.startswith('URL:'):
-            url = t.split(':', 1)[1].strip()
-        elif t.startswith('Enabled:'):
-            enabled = t.split(':', 1)[1].strip().lower() == 'yes'
-    return enabled, url
-
-
-def apply_pac(port=7891, cfg=None):
-    """按白名单下发 PAC（与 Rust system_proxy::apply_pac 同语义）并逐服务读回对账。"""
-    cfg = cfg if isinstance(cfg, dict) else read_config()
-    domains = proxy_domains_from_config_py(cfg)
-    if not domains:
-        raise RuntimeError('PAC 白名单为空：请先在「域名分流」里添加 target=代理 的域名规则；'
-                           '若不希望改系统设置，把入口模式设为「不改系统设置（仅端口）」')
-    services = list_network_services()
-    if not services:
-        raise RuntimeError('未检测到网络服务，无法下发 PAC 配置')
-    url = ensure_pac_server(build_pac_py(port, domains))
-    states, mismatched = [], []
-    for svc in services:
-        errors = []
-        for get_flag, set_flag, state_flag in (
-                ('-getwebproxy', '-setwebproxy', '-setwebproxystate'),
-                ('-getsecurewebproxy', '-setsecurewebproxy', '-setsecurewebproxystate'),
-                ('-getsocksfirewallproxy', '-setsocksfirewallproxy', '-setsocksfirewallproxystate')):
-            reset_channel_residue(svc, get_flag, set_flag, state_flag)
-        for flag, extra in (('-setautoproxyurl', [url]), ('-setautoproxystate', ['on'])):
-            try:
-                p = subprocess.run(['/usr/sbin/networksetup', flag, svc] + extra,
-                                   capture_output=True, text=True, timeout=15)
-                if p.returncode != 0:
-                    errors.append(f'{flag}: {p.stderr.strip()}')
-            except Exception as e:
-                errors.append(f'{flag}: {e}')
-        en, u = _read_autoproxy(svc)
-        ok = en and u == url and not errors
-        states.append({'service': svc, 'enabled': en, 'url': u, 'ok': ok, 'errors': errors})
-        if not ok:
-            mismatched.append(svc)
-    return {'pacUrl': url, 'services': states, 'allOk': not mismatched, 'mismatched': mismatched}
-
-
-def clear_pac_only():
-    """只关 PAC（不动已还原的全局代理条），返回错误清单。"""
-    errs = []
-    try:
-        services = list_network_services()
-    except Exception as e:
-        return [f'枚举网络服务失败: {e}']
-    for svc in services:
-        try:
-            p = subprocess.run(['/usr/sbin/networksetup', '-setautoproxystate', svc, 'off'],
-                               capture_output=True, text=True, timeout=15)
-            if p.returncode != 0:
-                errs.append(f'{svc}: PAC 关闭失败 {p.stderr.strip()}')
-        except Exception as e:
-            errs.append(f'{svc}: PAC 关闭失败 {e}')
-    stop_pac_server()
-    return errs
-
-
-def disable_entry():
-    """统一收尾：关 PAC + 关全局代理并清脏地址（与 Rust disable_all_proxy 同语义）。"""
-    errs = clear_pac_only()
-    try:
-        services = list_network_services()
-    except Exception as e:
-        errs.append(f'枚举网络服务失败: {e}')
-        return errs
-    for svc in services:
-        for get_flag, set_flag, state_flag in (
-                ('-getwebproxy', '-setwebproxy', '-setwebproxystate'),
-                ('-getsecurewebproxy', '-setsecurewebproxy', '-setsecurewebproxystate'),
-                ('-getsocksfirewallproxy', '-setsocksfirewallproxy', '-setsocksfirewallproxystate')):
-            reset_channel_residue(svc, get_flag, set_flag, state_flag)
-    return errs
-
-
-def apply_entry_mode(cfg, port=7891):
-    """按 entry_mode 下发流量入口（与 Rust lib.rs::apply_entry 同语义），三模式互斥。"""
-    mode = entry_mode_of(cfg)
-    if mode == 'pac':
-        return apply_pac(port, cfg)
-    if mode == 'system':
-        # 与 Rust 一致：切 system 前先清 PAC（否则两套入口同时生效）
-        clear_pac_only()
-        return set_system_proxy(True, port)
-    return {'enabled': False, 'allOk': True, 'mismatched': [], 'services': []}
 
 
 def _snake_to_camel(s):
@@ -678,314 +295,6 @@ def write_config(cfg):
         pass
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# P1-2 接管账本（ledger.json）——与 Rust src-tauri/src/ledger.rs 共写同一文件，
-# schema 逐键一致（camelCase：version/sessions/id/status/reason/startedTs/
-# settledTs/settledReason/entries/kind/key/before/after/reversible/ts）。
-# 立场：接管必须先记账后动手；启动清理 ≠ 接管（只有显式启停/接管入口留账）。
-# JSON 键改动必须两侧同步（schema 回归锁在 tests/test_regressions.py）。
-# ─────────────────────────────────────────────────────────────────────────────
-
-LEDGER_PATH = os.path.expanduser('~/Library/Application Support/magic-agent/ledger.json')
-
-
-def _now_ts():
-    return int(time.time())
-
-
-def _ledger_load():
-    """读账本。缺失→空；损坏→原文件保全为 .corrupt 证据（已有 corrupt 不覆盖，
-    加时间戳另存）后从空账本继续。返回 (ledger, note)，note 非空必须打日志——静默=丢证据。
-    与 Rust ledger.rs::load 同语义。"""
-    if not os.path.exists(LEDGER_PATH):
-        return {'version': 1, 'sessions': []}, None
-    try:
-        with open(LEDGER_PATH) as f:
-            data = json.load(f)
-        if (not isinstance(data, dict) or not isinstance(data.get('version'), int)
-                or data.get('version', 0) < 1 or not isinstance(data.get('sessions'), list)):
-            raise ValueError('schema 异常')
-        return data, None
-    except Exception as e:
-        base = LEDGER_PATH + '.corrupt'
-        bak = base if not os.path.exists(base) else f'{base}.{_now_ts()}'
-        try:
-            os.rename(LEDGER_PATH, bak)
-            note = f'账本损坏（{e}），原文件已保全为 {bak}，从空账本继续'
-        except OSError as re_e:
-            note = f'账本损坏（{e}），且备份失败（{re_e}），从空账本继续'
-        return {'version': 1, 'sessions': []}, note
-
-
-def _ledger_save(ledger):
-    # 原子写 + 0600（chmod 在 rename 前，与 Rust 同序，防泄露窗口）
-    os.makedirs(os.path.dirname(LEDGER_PATH), exist_ok=True)
-    tmp = LEDGER_PATH + '.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(ledger, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, LEDGER_PATH)
-
-
-def _snapshot_channel(svc, flag):
-    """单通道完整原值（enabled/server/port）——还原的依据，不是"达标"判定。
-    读法用 -get*proxy 三件套（真机唯一可靠读法）。失败返回兜底值 + error。"""
-    try:
-        p = subprocess.run(['/usr/sbin/networksetup', flag, svc],
-                           capture_output=True, text=True, timeout=10)
-        if p.returncode != 0:
-            return {'enabled': False, 'server': '', 'port': 0}, f'{flag}: {p.stderr.strip()}'
-        enabled, port = _parse_proxy_detail(p.stdout)
-        server = ''
-        for line in p.stdout.splitlines():
-            s = line.strip()
-            if s.startswith('Server:'):
-                server = s.split(':', 1)[1].strip()
-        return {'enabled': enabled, 'server': server, 'port': port}, None
-    except Exception as e:
-        return {'enabled': False, 'server': '', 'port': 0}, f'{flag}: {e}'
-
-
-def snapshot_system_proxy():
-    """逐服务完整原值快照（账本 before）。与 Rust system_proxy::snapshot_system_proxy 同语义。"""
-    snaps = []
-    for svc in list_network_services():
-        errors = []
-        channels = {}
-        for key, flag in (('http', '-getwebproxy'), ('https', '-getsecurewebproxy'), ('socks', '-getsocksfirewallproxy')):
-            ch, err = _snapshot_channel(svc, flag)
-            channels[key] = ch
-            if err:
-                errors.append(err)
-        snaps.append({'service': svc, **channels, 'errors': errors})
-    return snaps
-
-
-def ledger_begin(reason):
-    """接管开始记账：必须在任何状态变更前调用。已有 open 会话 → 不动账本
-    （before 永远是【最初】原值），返回 False。与 Rust begin_takeover 同语义。"""
-    ledger, note = _ledger_load()
-    if note:
-        print(f'[ledger] {note}', file=sys.stderr)
-    if any(s.get('status') == 'open' for s in ledger['sessions']):
-        return False
-    ts = _now_ts()
-    entries = [{
-        'kind': 'system_proxy', 'key': s['service'], 'before': s,
-        'after': None, 'reversible': True, 'ts': ts,
-    } for s in snapshot_system_proxy()]
-    session = {
-        'id': f'ls-{ts}-{os.getpid()}', 'status': 'open', 'reason': reason,
-        'startedTs': ts, 'entries': entries,
-    }
-    ledger['sessions'].append(session)
-    _ledger_save(ledger)
-    return True
-
-
-def ledger_record_killed(procs):
-    """被清理的第三方进程入账（不可逆项 reversible=false）。无 open 会话静默跳过。"""
-    if not procs:
-        return
-    ledger, note = _ledger_load()
-    if note:
-        print(f'[ledger] {note}', file=sys.stderr)
-    ts = _now_ts()
-    for s in ledger['sessions']:
-        if s.get('status') == 'open':
-            s['entries'].extend({
-                'kind': 'process', 'key': p, 'before': 'running',
-                'after': 'killed', 'reversible': False, 'ts': ts,
-            } for p in procs)
-            break
-    _ledger_save(ledger)
-
-
-def ledger_settle(reason):
-    """结账（接管正常结束）。无 open 会话返回 False，幂等。与 Rust settle_open 同语义。"""
-    ledger, note = _ledger_load()
-    if note:
-        print(f'[ledger] {note}', file=sys.stderr)
-    done = False
-    for s in ledger['sessions']:
-        if s.get('status') == 'open':
-            s['status'] = 'settled'
-            s['settledTs'] = _now_ts()
-            s['settledReason'] = reason
-            done = True
-            break
-    if done:
-        _ledger_save(ledger)
-    return done
-
-
-def _restore_channel(svc, flag, state_flag, raw):
-    """按快照原值恢复单通道（与 Rust restore_channel 同语义）。返回错误串或 None。"""
-    try:
-        if raw.get('enabled'):
-            server = raw.get('server') or '127.0.0.1'
-            port = str(raw.get('port') or 0)
-            p = subprocess.run(['/usr/sbin/networksetup', flag, svc, server, port],
-                               capture_output=True, text=True, timeout=15)
-            if p.returncode != 0:
-                return f'{flag} {svc}: {p.stderr.strip()}'
-            p2 = subprocess.run(['/usr/sbin/networksetup', state_flag, svc, 'on'],
-                                capture_output=True, text=True, timeout=15)
-            if p2.returncode != 0:
-                return f'{state_flag} {svc}: {p2.stderr.strip()}'
-        else:
-            p = subprocess.run(['/usr/sbin/networksetup', state_flag, svc, 'off'],
-                               capture_output=True, text=True, timeout=15)
-            if p.returncode != 0:
-                return f'{state_flag} {svc}: {p.stderr.strip()}'
-        return None
-    except Exception as e:
-        return f'{flag} {svc}: {e}'
-
-
-def restore_service_snapshot(snap):
-    """回放一个服务（HTTP→HTTPS→SOCKS，与 Rust 同序）。快照不完整跳过并如实报告。"""
-    if snap.get('errors'):
-        return [f"{snap.get('service')}: 快照不完整（{'；'.join(snap['errors'])}），跳过还原"]
-    errs = []
-    for key, flag, state_flag in (
-            ('http', '-setwebproxy', '-setwebproxystate'),
-            ('https', '-setsecurewebproxy', '-setsecurewebproxystate'),
-            ('socks', '-setsocksfirewallproxy', '-setsocksfirewallproxystate')):
-        e = _restore_channel(snap['service'], flag, state_flag, snap.get(key) or {})
-        if e:
-            errs.append(e)
-    return errs
-
-
-def ledger_rollback(reason):
-    """P1-3 回滚原语：当前 open 会话的 system_proxy 条目按 before 逐服务回放，
-    然后结账。返回 (回放错误清单, 是否有账可回, 账本是否含不可逆 process 项)。
-    与 Rust rollback_session 同语义：process 项回不来，如实声明不假装。"""
-    session = ledger_open_session()
-    if session is None:
-        return [], False, False
-    errs = []
-    had_procs = False
-    for entry in session.get('entries', []):
-        if entry.get('kind') != 'system_proxy':
-            had_procs = True
-            continue
-        before = entry.get('before')
-        if not isinstance(before, dict) or 'service' not in before:
-            errs.append(f"{entry.get('key')}: 快照解析失败，跳过还原")
-            continue
-        errs.extend(restore_service_snapshot(before))
-    try:
-        ledger_settle(reason)
-    except Exception as e:
-        errs.append(f'结账失败：{e}')
-    return errs, True, had_procs
-
-
-def ledger_open_session():
-    """当前未结账本（dict 或 None）。损坏保全 note 同样如实打日志。"""
-    ledger, note = _ledger_load()
-    if note:
-        print(f'[ledger] {note}', file=sys.stderr)
-    for s in ledger['sessions']:
-        if s.get('status') == 'open':
-            return s
-    return None
-
-
-def judge_drift(mismatched):
-    """P1-4 漂移判定（与 Rust judge_drift 同口径的纯函数部分）：
-    接管生效中逐服务读回的不达标清单非空 = 外部改动 detected。
-    返回漂移服务清单；无漂移返回 None。"""
-    return list(mismatched) if mismatched else None
-
-
-def probe_drift(port=7891):
-    """P1-4 漂移抽验：接管生效中（有未结账本）时，逐服务读回系统代理现值，
-    期望它们仍指向 127.0.0.1:接管端口。返回漂移服务清单或 None。
-    仅只读，不写任何状态。MCP 无常驻线程，由 status 调用惰性触发——
-    且只在确有未结账本且内核在跑时执行，避免无接管场景放大 networksetup 开销。"""
-    if ledger_open_session() is None:
-        return None
-    if not mihomo_running():
-        return None
-    services = list_network_services()
-    if not services:
-        return None
-    states = verify_system_proxy(services, port, True)
-    mismatched = [st['service'] for st in states
-                  if not (st['httpOn'] and st['httpsOn'] and st['socksOn']) or st['errors']]
-    return judge_drift(mismatched)
-
-
-def mihomo_running():
-    """内核是否【真正在服务】（与 Rust 侧 mihomo.rs::status 逻辑保持一致）。
-
-    旧实现只 pgrep 进程存在 → 会把"孤儿内核"（进程活着但端口/API 都没监听）
-    误判为"代理已在运行"，导致 start_proxy 直接返回"已在运行"而拒绝真正启动，
-    代理实际不工作。修复：要求 (进程存在 或 端口开放) 且 控制 API 可响应。
-    """
-    has_proc = bool(subprocess.run(
-        ['/usr/bin/pgrep', '-f', MIHOMO_PGREP_PATTERN],
-        capture_output=True, text=True).stdout.strip())
-    if not has_proc:
-        return False
-    # 进程在，但必须确认控制 API 真的能响应（端口已就绪），才算"在运行"
-    api = api_get('/version', timeout=2)
-    return 'error' not in api
-
-
-def stop_mihomo():
-    # v0.4.1：用户态直接结束内核进程（内核是普通用户进程，无需特权控制器/osascript）
-    p = subprocess.run(['/usr/bin/pgrep', '-f', MIHOMO_PGREP_PATTERN],
-                       capture_output=True, text=True)
-    for pid in p.stdout.strip().split():
-        try:
-            subprocess.run(['/bin/kill', pid], capture_output=True, text=True, timeout=10)
-        except Exception:
-            pass
-
-
-def ensure_runtime_bin():
-    """把内核复制到 runtime/bin 常驻（幂等）。App 升级替换 .app 不影响运行中的 mihomo。"""
-    src = _project_resource_bin()
-    if not os.path.exists(src):
-        return
-    dst_dir = RUNTIME_DIR + '/bin'
-    os.makedirs(dst_dir, exist_ok=True)
-    dst = dst_dir + '/mihomo'
-    need = True
-    if os.path.exists(dst):
-        try:
-            with open(src, 'rb') as f1, open(dst, 'rb') as f2:
-                need = f1.read() != f2.read()
-        except OSError:
-            need = True
-    if need:
-        shutil.copyfile(src, dst)
-        os.chmod(dst, 0o755)
-
-
-def start_mihomo():
-    # v0.4.1：用户态直接启动（内核零特权需求——TUN 已关闭、全部端口为普通端口，
-    # 无需 sudoers 特权控制器、无需 osascript 弹窗提权）
-    ensure_runtime_bin()
-    conf = RUNTIME_DIR + '/mihomo.yaml'
-    log = RUNTIME_DIR + '/mihomo.log'
-    err = RUNTIME_DIR + '/mihomo.err.log'
-    rotate_log(log)
-    rotate_log(err)
-    lf = open(log, 'ab')
-    ef = open(err, 'ab')
-    p = subprocess.Popen([MIHOMO_BIN, '-f', conf, '-d', RUNTIME_DIR],
-                         stdout=lf, stderr=ef, start_new_session=True)
-    return str(p.pid)
-
-
 def _yaml_quote(s):
     """把字符串安全嵌入 YAML 双引号，防止恶意订阅字段（含 " 或换行）注入配置行。"""
     return (s.replace('\\', '\\\\').replace('"', '\\"')
@@ -1011,273 +320,14 @@ def _sanitize_node_name(s):
     return ''.join(c for c in s if c not in ',\r\n' and not (ord(c) < 0x20))
 
 
-def generate_config(cfg):
-    """根据 AppConfig 生成 mihomo.yaml"""
-    nodes = cfg.get('nodes', [])
-    selected = cfg.get('selectedNode') or (nodes[0]['name'] if nodes else None)
-    lines = []
-    lines.append('mixed-port: 7891')
-    lines.append('mode: rule')
-    # TUN 只接管「明确要代理」的流量，绝不碰直连流量（默认直连架构）：
-    #   auto-route: false 不再改系统默认路由，所有未指名的流量走系统原生直连，
-    #   不被网络管理"进-出"污染（尤其 AI 助手的超长流式 JSON 请求）。
-    # v0.4.1：TUN 彻底关闭（enable:true 需要 root，且 dns-hijack any:53 绑定特权端口；
-    # 本项目红线冻结 auto-route=false，TUN 不承载日常流量，系统代理是唯一流量入口）。
-    # 关闭后内核零特权需求，普通用户态即可运行（与 Rust 侧 build_conf 保持一致）。
-    lines.append('tun:')
-    lines.append('  enable: false')
-    # 两条物理上分开的「路」：智能体自己选节点代理(7893)还是本机直连(7892)，
-    # 进去后 mihomo 不再二次判断。这与 Rust 侧 build_conf 保持一致。
-    # 安全红线：listeners 必须逐条显式 listen: 127.0.0.1——allow-lan: false 管不到
-    # listeners，不写 listen 时 mihomo 默认绑 0.0.0.0，局域网可匿名白嫖本机节点出口。
-    lines.append('listeners:')
-    lines.append('  - name: proxy-only')
-    lines.append('    type: mixed')
-    lines.append(f'    port: {PROXY_PORT}')
-    lines.append('    listen: 127.0.0.1')
-    lines.append('    proxy: PROXY')
-    lines.append('  - name: direct-only')
-    lines.append('    type: mixed')
-    lines.append(f'    port: {DIRECT_PORT}')
-    lines.append('    listen: 127.0.0.1')
-    lines.append('    proxy: DIRECT')
-    lines.append('log-level: info')
-    lines.append('allow-lan: false')
-    lines.append('ipv6: false')
-    lines.append('find-process-mode: always')
-    lines.append('external-controller: 127.0.0.1:19091')
-    # 控制 API 鉴权（与 Rust 侧共享 config.json 的 apiSecret 字段）
-    if cfg.get('apiSecret'):
-        lines.append(f'secret: {cfg["apiSecret"]}')
-    lines.append('geo-auto-update: false')
-    lines.append('geodata-mode: false')
-    lines.append('geodata-loader: memconservative')
-    lines.append('')
-    lines.append('dns:')
-    lines.append('  enable: true')
-    lines.append('  listen: 127.0.0.1:1054')
-    lines.append('  enhanced-mode: redir-host')
-    lines.append('  nameserver:')
-    lines.append('    - https://dns.alidns.com/dns-query')
-    lines.append('    - https://doh.pub/dns-query')
-    lines.append('  fallback:')
-    lines.append('    - tls://8.8.8.8')
-    lines.append('    - tls://1.1.1.1')
-    lines.append('  fallback-filter:')
-    lines.append('    geoip: true')
-    lines.append('    geoip-code: CN')
-    lines.append('')
-    lines.append('proxies:')
-    for n in nodes:
-        proto = str(n.get('proto', 'vless'))
-        lines.append(f'  - name: "{_yaml_quote(str(n["name"]))}"')
-        if proto == 'vmess':
-            # P2-11（v0.4.1）：vmess 分支（uuid/alterId/cipher + ws-opts）
-            lines.append(f'    type: vmess')
-            lines.append(f'    server: "{_yaml_quote(str(n["server"]))}"')
-            lines.append(f'    port: {n["port"]}')
-            lines.append(f'    uuid: "{_yaml_quote(str(n.get("uuid", "")))}"')
-            lines.append('    alterId: 0')
-            lines.append('    cipher: auto')
-            lines.append(f'    network: {_yaml_quote(str(n.get("network", "tcp")))}')
-            lines.append(f'    tls: {n.get("tls", True)}')
-            lines.append(f'    udp: {n.get("udp", True)}')
-            lines.append(f'    client-fingerprint: "{_yaml_quote(str(n.get("fingerprint", "chrome")))}"')
-            if n.get('sni'):
-                lines.append(f'    servername: "{_yaml_quote(str(n["sni"]))}"')
-            if str(n.get('network', 'tcp')) == 'ws' and n.get('wsPath'):
-                lines.append('    ws-opts:')
-                lines.append(f'      path: "{_yaml_quote(str(n["wsPath"]))}"')
-                lines.append('      headers:')
-                lines.append(f'        Host: "{_yaml_quote(str(n["server"]))}"')
-        elif proto == 'trojan':
-            # trojan 分支（password + tls/sni）
-            lines.append(f'    type: trojan')
-            lines.append(f'    server: "{_yaml_quote(str(n["server"]))}"')
-            lines.append(f'    port: {n["port"]}')
-            lines.append(f'    password: "{_yaml_quote(str(n.get("password", "")))}"')
-            lines.append(f'    udp: {n.get("udp", True)}')
-            lines.append(f'    network: {_yaml_quote(str(n.get("network", "tcp")))}')
-            if n.get('tls') or n.get('sni'):
-                lines.append(f'    tls: {n.get("tls", True)}')
-                lines.append(f'    sni: "{_yaml_quote(str(n.get("sni", "")))}"')
-        else:
-            # vless（默认）
-            lines.append(f'    type: vless')
-            lines.append(f'    server: "{_yaml_quote(str(n["server"]))}"')
-            lines.append(f'    port: {n["port"]}')
-            lines.append(f'    uuid: "{_yaml_quote(str(n["uuid"]))}"')
-            lines.append(f'    network: {_yaml_quote(str(n.get("network", "tcp")))}')
-            lines.append(f'    tls: {n.get("tls", True)}')
-            lines.append(f'    udp: {n.get("udp", True)}')
-            lines.append(f'    flow: "{_yaml_quote(str(n.get("flow", "")))}"')
-            lines.append(f'    client-fingerprint: "{_yaml_quote(str(n.get("fingerprint", "chrome")))}"')
-            if n.get('sni'):
-                lines.append(f'    servername: "{_yaml_quote(str(n["sni"]))}"')
-            if n.get('publicKey'):
-                lines.append('    reality-opts:')
-                lines.append(f'      public-key: "{_yaml_quote(str(n["publicKey"]))}"')
-                lines.append(f'      short-id: "{_yaml_quote(str(n.get("shortId", "")))}"')
-    lines.append('')
-    lines.append('proxy-groups:')
-    # PROXY 组：fallback 类型——选中节点优先，探测失败自动落到下一个可用节点（与 mihomo.rs 保持一致）
-    lines.append('  - name: PROXY')
-    lines.append('    type: fallback')
-    lines.append('    url: http://www.gstatic.com/generate_204')
-    lines.append('    interval: 60')
-    lines.append('    proxies:')
-    ordered = sorted(nodes, key=lambda x: 0 if x['name'] == selected else 1)
-    for n in ordered:
-        lines.append(f'      - "{_yaml_quote(str(n["name"]))}"')
-    for n in nodes:
-        # 组名与规则引用必须用同一净化结果（_sanitize_node_name），否则对不上
-        lines.append(f'  - name: "NODE-{_yaml_quote(_sanitize_node_name(str(n["name"])))}"')
-        lines.append('    type: select')
-        lines.append('    proxies:')
-        lines.append(f'      - "{_yaml_quote(str(n["name"]))}"')
-    lines.append('')
-    lines.append('rules:')
-    # 两条「路」的死锁分流（IN-PORT 双保险）：从 7893 端口进来的无条件走 PROXY、
-    # 从 7892 端口进来的无条件 DIRECT。优先级高于下面所有规则（含 GEOSITE,cn）。
-    # 用户要求 mihomo 不自动判断国内外，决策权在智能体——自己选走代理还是直连。
-    lines.append(f'  - IN-PORT,{PROXY_PORT},PROXY')
-    lines.append(f'  - IN-PORT,{DIRECT_PORT},DIRECT')
-    # 默认直连架构（与 src-tauri/src/mihomo.rs build_rules 保持一致，顺序即优先级）：
-    # 第0层 保命直连名单：AI 助手中转站等目标永远走系统原生路由，绝不进隧道。
-    for d in PROTECTED_DIRECT_DOMAINS:
-        lines.append(f'  - IP-CIDR,{d}/32,DIRECT,no-resolve')
-    # 第1层 进程级：防卷——节点服务器自身流量永远直连（多节点共用服务器时去重）
-    seen_servers = set()
-    for n in nodes:
-        server = _sanitize_rule_field(str(n['server']))
-        # 含非法字符（换行/逗号等）视为恶意输入，跳过，绝不生成规则
-        if not server or server != str(n['server']).strip():
-            continue
-        if server in seen_servers:
-            continue
-        seen_servers.add(server)
-        if server.replace('.', '').isdigit():
-            lines.append(f'  - IP-CIDR,{server}/32,DIRECT,no-resolve')
-        else:
-            lines.append(f'  - DOMAIN-SUFFIX,{server},DIRECT')
-    # 第2层 域名级：显式域名规则（target 支持 proxy/direct/节点名）
-    for dr in cfg.get('domainRules', []):
-        domain = _sanitize_rule_field(str(dr.get('domain', '')))
-        if not domain or domain != str(dr.get('domain', '')).strip():
-            continue
-        t = dr.get('target', 'direct')
-        if t == 'proxy':
-            target = 'PROXY'
-        elif t == 'direct':
-            target = 'DIRECT'
-        else:
-            valid_nodes = {str(n.get('name', '')).strip() for n in nodes}
-            target = (f'NODE-{_sanitize_node_name(str(t))}'
-                      if str(t).strip() in valid_nodes else 'PROXY')
-        lines.append(f'  - DOMAIN-SUFFIX,{domain},{target}')
-    # 第2层续：国内域名/IP 清单直连，解决"软件设为代理后访问百度绕美国"
-    lines.append('  - GEOSITE,cn,DIRECT')
-    lines.append('  - GEOIP,CN,DIRECT')
-    # 第3层 节点级：进程规则（软件默认去向），隧道内剩余流量按此转发
-    for app in cfg.get('apps', []):
-        if not app.get('confirmed'):
-            continue
-        paths = app_paths_for(app['id'])
-        if app.get('mode') == 'proxy':
-            node = app.get('node')
-            valid_nodes = {str(n.get('name', '')).strip() for n in nodes}
-            target = (f'NODE-{_sanitize_node_name(str(node))}'
-                      if node and str(node).strip() in valid_nodes else 'PROXY')
-        else:
-            target = 'DIRECT'
-        for p in paths:
-            lines.append(f'  - PROCESS-PATH-REGEX,^{p},{target}')
-    lines.append('  - GEOIP,LAN,DIRECT,no-resolve')
-    lines.append('  - MATCH,DIRECT')
-    return '\n'.join(lines) + '\n'
-
-
-def app_paths_for(app_id):
-    """根据 app id（app-<Name> 或 bin-<绝对路径>）返回 mihomo 规则路径前缀。"""
-    import re as _re
-    # bin- 前缀：非 .app 的裸二进制（如监控 daemon），id 后半段就是进程路径
-    if app_id.startswith('bin-'):
-        return [_re.escape(app_id[4:])]
-    name = app_id
-    if app_id.startswith('app-'):
-        name = app_id[4:]
-    paths = []
-    for base in ['/Applications', '/System/Applications', '/System/Applications/Utilities']:
-        app_dir = os.path.join(base, name + '.app')
-        if os.path.isdir(app_dir):
-            p = _re.escape(app_dir + '/Contents/')
-            paths.append(p)
-            break
-    if not paths:
-        # 未找到 App 时用名字构造常见路径
-        paths.append(_re.escape('/Applications/' + name + '.app/Contents/'))
-    if name == 'Safari':
-        paths.append(_re.escape('/System/Library/Frameworks/WebKit.framework/'))
-    return paths
-
-
-def _write_mihomo_conf(conf_text):
-    """写 mihomo.yaml 并收紧为 0600（含 API secret/节点 UUID/公钥，0644 会信息泄露）。"""
-    path = RUNTIME_DIR + '/mihomo.yaml'
-    with open(path, 'w') as f:
-        f.write(conf_text)
-    os.chmod(path, 0o600)
-
-
-def regenerate_config():
-    cfg = read_config()
-    if 'error' in cfg:
-        return cfg
-    os.makedirs(RUNTIME_DIR, exist_ok=True)
-    conf = generate_config(cfg)
-    _write_mihomo_conf(conf)
-    return {'ok': True}
-
-
-def hot_reload_rules(cfg):
-    """写完整 YAML 后重载运行中的 mihomo。
-    优先 PUT /configs 全量重载（免 root、不弹授权框，实测进程规则完整保留）；
-    失败再退回提权 SIGHUP。注意：PATCH /configs 会丢多条 PROCESS-PATH-REGEX，不可用。
-    """
-    try:
-        os.makedirs(RUNTIME_DIR, exist_ok=True)
-        conf_text = generate_config(cfg)
-        conf_path = RUNTIME_DIR + '/mihomo.yaml'
-        _write_mihomo_conf(conf_text)
-        if mihomo_running():
-            # 首选：API 全量重载
-            try:
-                body = json.dumps({'path': conf_path}).encode()
-                req = urllib.request.Request(API + '/configs', data=body, method='PUT')
-                req.add_header('Content-Type', 'application/json')
-                _add_auth(req)
-                _OPENER.open(req, timeout=10)
-                return True
-            except Exception:
-                pass
-            # 兜底：提权 SIGHUP（会弹管理员授权框）
-            p = subprocess.run(['/usr/bin/pgrep', '-f', MIHOMO_PGREP_PATTERN], capture_output=True, text=True)
-            pid = p.stdout.strip().split()[0] if p.stdout.strip() else ''
-            if not pid:
-                return False
-            script = f'do shell script "/bin/kill -HUP {pid}" with administrator privileges'
-            p2 = subprocess.run(['/usr/bin/osascript', '-e', script], capture_output=True, text=True, timeout=300)
-            return p2.returncode == 0
-        return False
-    except Exception:
-        return False
-
-
 def _rule_reload_result(cfg, saved_message):
     """规则写入后的统一返回：保存成功但热更新失败必须明确暴露，不能假报 ok。"""
-    if mihomo_running() and not hot_reload_rules(cfg):
-        return {'ok': False, 'message': f'{saved_message}，但规则热更新失败；代理仍在运行，请重试或重启代理'}
-    return {'ok': True, 'message': saved_message}
+    if not mihomo_running():
+        return {'ok': True, 'message': saved_message}
+    r = _cli('reload')
+    if r.get('ok'):
+        return {'ok': True, 'message': saved_message}
+    return {'ok': False, 'message': f'{saved_message}，但规则热更新失败：{r.get("error")}'}
 
 
 def _is_private_or_reserved_ip(ip):
@@ -2055,296 +1105,30 @@ def _extract_pct(line, key):
     return 0.0
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# P1-1 audit_network：网络体检（只读采集）。与 Rust 侧 auditor.rs 同口径：
-# 同一份第三方名单、同一组死端口、同样的降级原则（单项失败→unknown 不炸整报）。
-# ─────────────────────────────────────────────────────────────────────────────
-
-_AUDIT_FOREIGN_APPS = [
-    'flclash', 'clash verge', 'clash-verge', 'clashverge', 'clash for windows',
-    'clashx', 'clash-nyanpasu', 'clash.meta', 'v2rayx', 'v2rayu', 'qv2ray',
-    'shadowsocksx', 'shadowsocks-ng', 'surge', 'quantumult', 'stash', 'loon',
-    'sing-box', 'singbox', 'trojan', 'naiveproxy', 'hysteria', 'xray', 'v2ray',
-]
-_AUDIT_FOREIGN_CORES = [
-    'flclashcore', 'clash-verge-service', 'clash-verge-service-ipc', 'verge-mihomo',
-    'clash-meta', 'clash-meta-core', 'sing-box', 'v2ray-core', 'xray-core',
-    'hysteria', 'naive', 'trojan-go',
-]
-# 本程序端口（与 Rust MihomoManager: port=7891, PROXY_PORT=7893, DIRECT_PORT=7892 一致）
-_AUDIT_OWN_PORTS = [7891, 7892, 7893]
-
-
-def _audit_run(bin_, args, cap=3.0):
-    """跑一条采集命令，超时/失败返回 None（降级），绝不抛异常。"""
-    try:
-        p = subprocess.run([bin_] + args, capture_output=True, text=True, timeout=cap)
-        return p.stdout if p.returncode == 0 or p.stdout else None
-    except Exception:
-        return None
-
-
-def _audit_foreign_procs():
-    """第三方代理进程：只匹配可执行路径首 token（与 Rust find_foreign_proxies 同铁律，
-    绝不匹配整个命令行，防误杀 grep/编辑器）。"""
-    out = _audit_run('/bin/ps', ['-axo', 'pid=,args='], 5)
-    if out is None:
-        return None
-    found = []
-    me = str(os.getpid())
-    ppid = str(os.getppid())
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        pid, args_s = parts[0], parts[1]
-        if pid in (me, ppid):
-            continue
-        low = args_s.lower()
-        if ('magic-agent' in low or 'magic_probe' in low or 'dump_conf' in low
-                or RUNTIME_DIR.lower() in low):
-            continue
-        exe = low.split()[0]
-        exe_name = exe.rsplit('/', 1)[-1]
-        hit = None
-        for key in _AUDIT_FOREIGN_APPS:
-            if key in exe or exe_name == key:
-                hit = key
-                break
-        if not hit:
-            for core in _AUDIT_FOREIGN_CORES:
-                if core in exe_name:
-                    hit = core + ' 内核'
-                    break
-        if hit:
-            found.append(f'{hit} (PID {pid})')
-    return found
-
-
-def _audit_listen():
-    """LISTEN 套接字摘要 + 端口占用者映射。"""
-    out = _audit_run('/usr/sbin/lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'], 3)
-    if out is None:
-        return None, None
-    sockets, holders = [], {}
-    for line in out.splitlines()[1:]:
-        cols = line.split()
-        if len(cols) < 9 or cols[-1] != '(LISTEN)':
-            continue
-        name = cols[-2]
-        idx = name.rfind(':')
-        if idx < 0:
-            continue
-        addr, port_s = name[:idx], name[idx + 1:]
-        try:
-            port = int(port_s)
-        except ValueError:
-            continue
-        addr_low = addr.lower()
-        lan = not (addr_low.startswith('127.') or addr in ('::1', '[::1]', 'localhost'))
-        sockets.append({'command': cols[0], 'pid': cols[1], 'port': port, 'lanExposed': lan})
-        holders.setdefault(port, []).append((cols[0], cols[1]))
-    return sockets, holders
-
-
-def _audit_stale_and_pac(holders):
-    """系统代理残留（指向本程序死端口但内核没在跑）+ PAC。
-    kernel_up 判定与 Rust 侧一致：按本程序内核进程存在与否（pgrep runtime 路径），
-    绝不能用"own 端口有 LISTEN"——第三方占用 7891 时会把真·死端口残留漏报。
-    只报告不自愈（改状态是 P1-3 编排的事）。"""
-    text = _audit_run('/usr/sbin/scutil', ['--proxy'], 3)
-    if text is None:
-        return {'detected': False, 'detail': 'scutil 采集失败（unknown）'}, 'unknown'
-    pac = ('yes' if 'ProxyAutoConfigEnable : 1' in text
-           else 'no' if 'ProxyAutoConfigEnable : 0' in text else 'unknown')
-
-    def gport(key):
-        for line in text.splitlines():
-            l = line.strip()
-            if l.startswith(key):
-                try:
-                    return int(l[len(key):].strip().lstrip(':').strip())
-                except ValueError:
-                    return None
-        return None
-
-    pg = _audit_run('/usr/bin/pgrep', ['-f', MIHOMO_PGREP_PATTERN], 3)
-    kernel_up = bool(pg and pg.strip())
-    hits = []
-    if not kernel_up:
-        if 'HTTPEnable : 1' in text:
-            p = gport('HTTPPort')
-            if p in _AUDIT_OWN_PORTS:
-                hits.append(f'HTTP 代理指向死端口 {p}')
-        if 'SOCKSEnable : 1' in text:
-            p = gport('SOCKSPort')
-            if p in _AUDIT_OWN_PORTS:
-                hits.append(f'SOCKS 代理指向死端口 {p}')
-    return {'detected': bool(hits), 'detail': '；'.join(hits)}, pac
-
-
-def _audit_route():
-    text = _audit_run('/sbin/route', ['-n', 'get', 'default'], 3)
-    if text is None:
-        return {'state': 'unknown'}
-    gw = iface = ''
-    for line in text.splitlines():
-        l = line.strip()
-        if l.startswith('gateway:'):
-            gw = l.split(':', 1)[1].strip()
-        elif l.startswith('interface:'):
-            iface = l.split(':', 1)[1].strip()
-    if not gw and not iface:
-        return {'state': 'unknown'}
-    return {'state': 'ok', 'gateway': gw, 'interface': iface,
-            'tunInterface': iface.startswith('utun')}
-
-
-def _audit_dns():
-    text = _audit_run('/usr/sbin/scutil', ['--dns'], 3)
-    if text is None:
-        return {'state': 'unknown', 'nameservers': []}
-    ns = []
-    in_first = False
-    for line in text.splitlines():
-        l = line.strip()
-        if l.startswith('resolver #'):
-            if l == 'resolver #1':
-                in_first = True
-            else:
-                break  # 只取 #1（系统默认出口），后续是分流 resolver
-        elif in_first and l.startswith('nameserver['):
-            rest = l.split(']', 1)[-1].strip().lstrip(':').strip()
-            if rest:
-                ns.append(rest)
-    return {'state': 'ok' if ns else 'unknown', 'nameservers': ns}
-
-
-def _audit_env():
-    names = ['http_proxy', 'https_proxy', 'all_proxy', 'ftp_proxy', 'no_proxy',
-             'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']
-    vars_ = [f'{n}={os.environ[n]}' for n in names if os.environ.get(n)]
-    return {'vars': vars_}
-
-
-def audit_network(args=None):
-    """网络体检总入口（纯只读，零副作用）：看清本机网络秩序现状——
-    第三方代理进程、本程序端口被占/对局域网暴露、崩溃残留系统代理、
-    默认路由与 TUN、DNS 出口、PAC、环境变量代理。不改任何状态。"""
-    degraded = []
-    foreign = _audit_foreign_procs()
-    if foreign is None:
-        degraded.append('foreign_procs')
-        foreign = []
-    sockets, holders = _audit_listen()
-    if sockets is None:
-        degraded.append('listen_sockets')
-        sockets, holders = [], {}
-    conflicts = []
-    for p in _AUDIT_OWN_PORTS:
-        for cmd, pid in (holders or {}).get(p, []):
-            if RUNTIME_DIR.lower() not in cmd.lower():
-                conflicts.append({'port': p, 'holderCommand': cmd, 'holderPid': pid})
-    stale, pac = _audit_stale_and_pac(holders)
-    lan_open = [{'command': s['command'], 'pid': s['pid'], 'port': s['port']}
-                for s in sockets if s['lanExposed'] and s['port'] in _AUDIT_OWN_PORTS]
-    route = _audit_route()
-    # P1-2：账本视角也是"秩序"的一部分——未结账本必须出现在体检结论里
-    open_ledger = None
-    try:
-        open_ledger = ledger_open_session()
-    except Exception as e:
-        print(f'[ledger] WARN 体检读取账本失败: {e}', file=sys.stderr)
-    summary_bits = []
-    if foreign:
-        summary_bits.append(f'{len(foreign)} 个第三方代理进程')
-    if conflicts:
-        summary_bits.append(f'{len(conflicts)} 个本程序端口被占')
-    if stale['detected']:
-        summary_bits.append('系统代理残留指向死端口')
-    if pac == 'yes':
-        summary_bits.append('PAC 自动代理已启用')
-    if lan_open:
-        summary_bits.append(f'{len(lan_open)} 个本程序端口对局域网暴露')
-    if route.get('tunInterface'):
-        summary_bits.append(f"默认路由走 {route['interface']}")
-    if open_ledger:
-        summary_bits.append(f"存在未结接管账本（{open_ledger.get('reason')}）")
-    summary = '、'.join(summary_bits) if summary_bits else '未发现混乱源'
-    if degraded:
-        summary += f'（{len(degraded)} 项采集降级）'
-    return {
-        'ts': int(time.time()),
-        'foreignProcs': foreign,
-        'portConflicts': conflicts,
-        'ownPortLanExposed': lan_open,
-        'staleProxy': stale,
-        'openLedger': open_ledger,
-        'route': route,
-        'dns': _audit_dns(),
-        'pacEnabled': pac,
-        'envProxy': _audit_env(),
-        'summary': summary,
-        'degraded': degraded,
-    }
-
-
 def doctor():
-    """一键自检：分流引擎、鉴权、fallback 组、节点健康。智能体排查问题的第一入口。"""
-    report = {}
-    cfg = read_config()
-    # 1. 配置完整性
-    report['config'] = {
-        'nodes': len(cfg.get('nodes', [])),
-        'selectedNode': cfg.get('selectedNode'),
-        'domainRules': len(cfg.get('domainRules', [])),
-        'apiSecret': bool(cfg.get('apiSecret')),
+    """一键自检：状态、节点、DNS。数据全部来自核心（--cli status / --dns-check）。"""
+    st = app_status()
+    if 'error' in st:
+        return {'ok': False, 'error': st['error']}
+    dns = _dns_check()
+    checks = {
+        'running': bool(st.get('running')),
+        'systemProxy': bool(st.get('systemProxy')),
+        'nodes': st.get('nodes', 0),
+        'selectedNode': st.get('selectedNode'),
+        'dnsOk': bool(dns.get('ok')),
+        'dnsServers': dns.get('servers', []),
     }
-    # 2. 进程与 API 鉴权
-    running = mihomo_running()
-    report['process'] = {'running': running}
-    if running:
-        try:
-            req = urllib.request.Request(API + '/version')
-            _add_auth(req)
-            v = json.loads(_OPENER.open(req, timeout=5).read())
-            report['auth'] = f"OK (mihomo {v.get('version', '?')})"
-        except Exception as e:
-            report['auth'] = f'FAIL ({str(e)[:60]})'
-        # 3. 生效配置里的 PROXY 组必须是 fallback（防回退成 select 丢掉故障转移）
-        try:
-            with open(RUNTIME_DIR + '/mihomo.yaml') as f:
-                text = f.read()
-            ok = '- name: PROXY\n    type: fallback' in text
-            report['failover_group'] = 'OK (PROXY=fallback)' if ok else 'FAIL (PROXY 不是 fallback！)'
-            report['secret_line'] = 'OK' if re.search(r'^secret:', text, re.M) else 'MISSING'
-        except Exception as e:
-            report['failover_group'] = f'FAIL ({str(e)[:60]})'
-        # 4. 节点健康
-        try:
-            report['nodes_health'] = node_health().get('nodes')
-        except Exception as e:
-            report['nodes_health'] = str(e)[:80]
-    else:
-        report['auth'] = 'SKIP (未运行)'
-        report['failover_group'] = 'SKIP'
-        report['nodes_health'] = 'SKIP'
-    # 5. 三层漏斗顺序抽检（读配置生成逻辑，不依赖运行态）
-    rules_text = None
-    try:
-        conf_path = RUNTIME_DIR + '/mihomo.yaml'
-        with open(conf_path) as f:
-            rules_text = f.read()
-        order_ok = (rules_text.find('IP-CIDR,') != -1 or True)
-        idx_geo = rules_text.find('GEOSITE,cn,DIRECT')
-        idx_match = rules_text.find('MATCH,DIRECT')
-        report['funnel_order'] = 'OK (GEOSITE 在 MATCH 兜底之前)' if 0 < idx_geo < idx_match else 'FAIL'
-    except Exception as e:
-        report['funnel_order'] = f'SKIP ({str(e)[:50]})'
-    return report
+    problems = []
+    if not checks['nodes']:
+        problems.append('尚未配置代理节点')
+    if not checks['dnsOk']:
+        problems.append('DNS 解析异常：' + str(dns.get('note', '')))
+    if checks['systemProxy'] and not checks['running']:
+        problems.append('系统代理开着但内核未运行，请点「恢复正常网络」')
+    if checks['running'] and not checks['systemProxy']:
+        problems.append('内核在跑但系统代理未开启（点「开启分流」）')
+    return {'ok': not problems, 'checks': checks, 'problems': problems}
 
 
 def check_update(args):
@@ -2532,37 +1316,33 @@ def check_network():
 
 
 TOOLS = [
-    {'name': 'status', 'description': '查看网络管理当前是否在运行、当前选中节点、系统代理状态、节点数量。不确定代理状态时先调这个'},
-    {'name': 'start_proxy', 'description': '启动代理并接管流量入口（系统代理指向 127.0.0.1:7891，需管理员授权）。接管后所有走系统代理的 App 流量进入分流引擎：按你的软件规则/域名规则决定直连或走哪个节点。'},
-    {'name': 'stop_proxy', 'description': '停止代理'},
+    {'name': 'status', 'description': '查看状态：是否在分流(running)、系统代理是否开启(systemProxy)、节点数量/当前节点。不确定状态时先调这个'},
+    {'name': 'start_proxy', 'description': '开启分流：启动内核并把系统代理指向 127.0.0.1:7891；之后按软件/域名规则决定直连还是走服务器，其余全部直连'},
+    {'name': 'stop_proxy', 'description': '关闭分流：停内核并关闭系统代理（不改 DNS）'},
     {'name': 'list_nodes', 'description': '列出代理节点'},
-    {'name': 'switch_node', 'description': '切换当前节点'},
-    {'name': 'list_apps', 'description': '列出软件分流配置'},
-    {'name': 'set_app_mode', 'description': '设置某 App 的代理模式（proxy/direct）'},
-    {'name': 'check_network', 'description': '测试国内外网站连通性'},
-    {'name': 'check_update', 'description': '检查 App 是否有新版本（只检查，不下载不安装）。按当前更新通道（local=本机 7878 测试源 / github=正式发布源）拉取版本信息并与当前版本比较。安装更新请让用户在 App 设置页操作'},
-    {'name': 'apply_update', 'description': '通过 MCP 直接升级 App（智能体可控的安装手段）：按当前通道拉取最新包 → Blake2b-512+Ed25519 验签（同一把发布公钥，验签不过绝不安装）→ 停运行中的旧 App → 覆盖安装到 /Applications。可用 {"channel": "local"|"github"} 覆盖通道。升级完成后用户重新打开 App 即可。'},
+    {'name': 'switch_node', 'description': '切换当前节点，如 {"name":"节点名"}'},
+    {'name': 'list_apps', 'description': '列出软件分流配置（哪些软件设为走代理/直连）'},
+    {'name': 'set_app_mode', 'description': '设置某 App 走代理或直连，如 {"id":"app-Google Chrome","mode":"proxy"}'},
+    {'name': 'check_network', 'description': '测试百度直连与当前节点到 Google 的连通性'},
+    {'name': 'check_update', 'description': '检查新版本（只读）'},
+    {'name': 'apply_update', 'description': '下载并安装更新（验签）'},
     {'name': 'list_domain_rules', 'description': '列出域名分流规则（哪些域名走代理/直连）'},
-    {'name': 'add_domain_rule', 'description': '添加或更新域名分流规则，target 支持 proxy（走代理）、direct（直连）或节点名（走指定节点），建议带 reason 注明服务于哪个密钥/软件。如 {"domain":"openai.com","target":"示例节点","reason":"WorkBuddy 的 OpenAI 密钥"}'},
-    {'name': 'remove_domain_rule', 'description': '删除域名分流规则，如 {"domain":"github.com"}'},
-    {'name': 'fetch_subscription', 'description': '从订阅 URL 拉取 VLESS 节点，如 {"url":"https://..."}'},
-    {'name': 'test_node_delay', 'description': '测试节点延迟（通过 mihomo API），如 {"name":"示例节点"}'},
-    {'name': 'list_free_models', 'description': '列出 OpenRouter 免费模型台账（读 docs/free_models.json，按厂商分组）。过期时用 scripts/openrouter_free_models.py 刷新。可选 {"vendor":"google"} 按厂商过滤'},
-    {'name': 'list_connections', 'description': '实时连接快照：当前每条流量走的主机、命中规则、出口节点、进程、上下行字节，按下载量排序。诊断"某软件流量到底走了哪"用这个，不要裸 curl。可选 {"limit":50}'},
-    {'name': 'node_health', 'description': '全部节点健康探测（延迟）+ fallback 组状态（当前实际使用哪个节点）。判断节点是否挂了/故障转移是否生效用这个'},
-    {'name': 'download_proxy', 'description': '【下载/访问网络前先调这个】拿到网络管理的两条路入口并自己决定走哪条。返回节点代理 http://127.0.0.1:7893（访问国外 GitHub/Google/HuggingFace/国外 API 用这条）、本机直连 http://127.0.0.1:7892（访问国内百度/腾讯/阿里用这条）。网络管理不替你自动分流，决策权在你：目标在国外走 7893，国内走 7892。可选 {"url":"https://..."} 会附带该域名的国内/国外建议（仅建议，最终你拍板）'},
-    {'name': 'doctor', 'description': '一键自检（排查任何"代理好像不对劲"先跑这个）：配置完整性、进程与 API 鉴权、fallback 故障转移组、secret、规则顺序、节点健康，返回各检查项 OK/FAIL'},
-    {'name': 'audit_network', 'description': '【网络体检，纯只读零副作用】看清本机网络秩序现状：第三方代理进程、本程序端口被谁占/是否对局域网暴露、崩溃残留的系统代理死端口、默认路由与 TUN 接口、DNS 出口、PAC、环境变量代理。返回 summary 一句话结论 + degraded 列出采集降级的维度。开代理前或怀疑"网络被人接管"时先跑这个；改状态请走 start_proxy/stop_proxy。'},
-    {'name': 'remove_privileged_helper', 'description': 'v0.4.1 安全整改：卸载旧特权控制器（弹一次管理员授权）：删除 sudoers 免密 root 白名单与 /usr/local/lib/magic-agent 下的 root 控制脚本。内核已用户态化（TUN 关闭、全普通端口），root 通道不再需要；卸载即封死系统后门级风险。旧版升级用户建议执行一次'},
-    {'name': 'probe_route', 'description': '【拿不准走哪条路时先调这个】实测「本机直连(7892) vs 节点代理(7893)」到同一个目标 url 的真实延迟 + 下载吞吐，返回对比数据和明确结论。不再凭国内/国外规则猜，而是实测路况后拍板。如 {"url":"https://huggingface.co"}，可选 {"timeout":12,"read_bytes":262144}'},
-    {'name': 'server_metrics', 'description': '云服务器一键探针：远程采集当前激活云服务器的 CPU/内存/磁盘/带宽/负载/在线时长，返回结构化数据。用于远程看清服务器状态（而不是盲敲命令）。未配置服务器时会返回配置指引'},
-    {'name': 'list_servers', 'description': '列出已配置的云服务器（SSH），标出当前激活的一台。server_metrics/ssh_exec 都作用于「当前激活」服务器，想确认或更换作用目标时先用这个看列表'},
-    {'name': 'select_server', 'description': '切换当前激活的云服务器（server_metrics/ssh_exec 的作用目标随之改变），如 {"id":"ssh-1.2.3.4"}。可用 id 从 list_servers 获取'},
-    {'name': 'set_system_proxy', 'description': '开/关 macOS 系统代理（指向 127.0.0.1:7891），如 {"enabled":true}。接管生效期间系统代理就是流量入口，请勿手动关闭（关了内核就空转，界面会提示漂移）。单独调整时才用。关系统代理前请确认代理内核在运行，否则用户会断网'},
-    {'name': 'ssh_exec', 'description': '在当前激活的云服务器上非交互式执行一条命令并返回 (stdout, stderr, exit_code)。用于远程管理服务器（装软件、看日志、跑脚本）。密码从 macOS Keychain 读取，不落盘。如 {"command":"df -h","timeout_secs":15}'},
-    {'name': 'restore_network', 'description': '【一键还原】停止代理内核，并按接管账本把系统代理逐服务回放到接管前的原值、结账。是 start_proxy 接管的逆操作；账本中"接管时关闭的第三方进程"不可逆，返回里如实列出。无未结账本时只停内核+关系统代理回直连并说明局限。'},
-    {'name': 'reapply_takeover', 'description': '【漂移归位】接管期间系统代理被外部改动（status 的 drift 字段非空）时，重新逐服务设回 127.0.0.1:7891 并回读对账。前提：内核在跑且有未结接管账本，否则拒绝改写。'},
-    {'name': 'guide', 'description': '返回网络管理的完整使用手册（是什么、何时用、两条路怎么选、各工具配合关系）。首次接触网络管理、或不确定该怎么用它时，先调这个了解全貌'},
+    {'name': 'add_domain_rule', 'description': '添加/更新域名分流规则，target 为 proxy / direct / 节点名'},
+    {'name': 'remove_domain_rule', 'description': '删除域名分流规则'},
+    {'name': 'fetch_subscription', 'description': '拉取订阅并添加节点'},
+    {'name': 'test_node_delay', 'description': '测试某节点延迟'},
+    {'name': 'list_free_models', 'description': '查看免费模型台账'},
+    {'name': 'list_connections', 'description': '查看实时连接'},
+    {'name': 'node_health', 'description': '查看全部节点延迟'},
+    {'name': 'download_proxy', 'description': '给出两条固定出口地址 7892 直连 / 7893 节点'},
+    {'name': 'doctor', 'description': '一键自检：内核/系统代理/节点/DNS'},
+    {'name': 'probe_route', 'description': '实测 7892 与 7893 两条路到目标的延迟和速度'},
+    {'name': 'server_metrics', 'description': '采集当前云服务器的 CPU/内存/磁盘/负载等'},
+    {'name': 'list_servers', 'description': '列出云服务器'},
+    {'name': 'select_server', 'description': '切换当前服务器'},
+    {'name': 'ssh_exec', 'description': '在当前服务器执行命令'},
+    {'name': 'restore_network', 'description': '恢复正常网络：停内核、关闭所有代理/PAC、清脏地址、修复被写死且不通的 DNS，并实际验证能否上网。任何时候都可调，用于"网络坏了"的一键恢复'},
+    {'name': 'guide', 'description': '返回完整使用手册'},
 ]
 
 
@@ -2578,8 +1358,7 @@ def _tool_schema(properties=None, required=None):
 
 
 _TOOL_SCHEMAS = {
-    'status': _tool_schema({'verify': {'type': 'boolean',
-                                       'description': 'true 时额外做逐服务 networksetup 读回对账（较慢），返回 services/mismatched/allOk'}}),
+    'status': _tool_schema(),
     'start_proxy': _tool_schema(),
     'stop_proxy': _tool_schema(),
     'list_nodes': _tool_schema(),
@@ -2607,8 +1386,6 @@ _TOOL_SCHEMAS = {
     'node_health': _tool_schema(),
     'download_proxy': _tool_schema({'url': {'type': 'string'}}),
     'doctor': _tool_schema(),
-    'audit_network': _tool_schema(),
-    'remove_privileged_helper': _tool_schema(),
     'probe_route': _tool_schema({
         'url': {'type': 'string'},
         'timeout': {'type': 'integer'},
@@ -2617,13 +1394,11 @@ _TOOL_SCHEMAS = {
     'server_metrics': _tool_schema(),
     'list_servers': _tool_schema(),
     'select_server': _tool_schema({'id': {'type': 'string'}}, ['id']),
-    'set_system_proxy': _tool_schema({'enabled': {'type': 'boolean'}}, ['enabled']),
-    'restore_network': _tool_schema(),
-    'reapply_takeover': _tool_schema(),
     'ssh_exec': _tool_schema({
         'command': {'type': 'string'},
         'timeout_secs': {'type': 'integer'},
     }, ['command']),
+    'restore_network': _tool_schema(),
     'guide': _tool_schema(),
 }
 
@@ -2642,156 +1417,23 @@ def call_tool(name, args):
         if unknown:
             return {'error': f'未知参数: {unknown}。{name} 支持的参数: {sorted(allowed) or "（无参数）"}'}
     if name == 'status':
-        running = mihomo_running()
-        cfg = read_config()
-        selected = cfg.get('selectedNode', '') if 'error' not in cfg else '?'
-        # systemProxy 用【真实】系统状态（scutil），而非 config 里的意图字段，
-        # 否则 App 重启后 config 仍是 true 但实际代理已关，会误导调用方。
-        result = {'running': running, 'selectedNode': selected,
-                  # v0.4.3：与 Rust AppStatus 同口径——入口生效 = PAC 或全局代理任一开着
-                  'systemProxy': entry_active(), 'entryMode': entry_mode_of(cfg),
-                  # P1-3：如实暴露接管状态——未结账本（异常退出残留）与确认模式开关
-                  'openLedger': ledger_open_session() is not None,
-                  'confirmTakeover': bool(cfg.get('confirmTakeover')) if 'error' not in cfg else False,
-                  'nodes': len(cfg.get('nodes', [])) if 'error' not in cfg else 0}
-        # P1-4 漂移巡检：仅接管生效中（有未结账本且内核在跑）才抽验系统代理现值，
-        # 返回被外部改离接管态的服务清单（None=无漂移/未接管）。probe_drift 自带
-        # 守卫，未接管场景零额外开销。发现漂移 → AI 可调 reapply_takeover 归位。
-        drift = probe_drift()
-        if drift:
-            result['drift'] = {'services': drift}
-        # P0-1：verify=true 时做逐服务读回对账（默认关，避免轮询放大 networksetup 开销）。
-        # 达标口径：系统代理开着 → 应精确指向 127.0.0.1:7891；关着 → 应全部 Enabled:No。
-        # 与 set 路径同用 verify_system_proxy(services, want_port, expect_on)。
-        if (args or {}).get('verify'):
-            services = list_network_services()
-            enabled = result['systemProxy']
-            states = verify_system_proxy(services, 7891, enabled)
-            mismatched = [st['service'] for st in states
-                          if not (st['httpOn'] and st['httpsOn'] and st['socksOn']) or st['errors']]
-            result['verify'] = {'allOk': bool(states) and not mismatched,
-                                'mismatched': mismatched, 'services': states}
-        return result
+        st = app_status()
+        if 'error' in st:
+            return {'error': st['error']}
+        dns = _dns_check()
+        st['dnsOk'] = bool(dns.get('ok'))
+        st['dnsNote'] = dns.get('note', '')
+        return st
     elif name == 'start_proxy':
-        # v0.4.3：入口模式与 Rust start_proxy 同语义
-        #   off    → 只启动内核/端口，绝不下发任何系统代理/PAC，也不记账
-        #   pac    → 记账 + 下发白名单 PAC（失败回滚）
-        #   system → 记账 + 下发全局系统代理（失败回滚）
-        cfg0 = read_config()
-        mode = entry_mode_of(cfg0)
-        if mihomo_running():
-            if mode == 'off':
-                if 'error' not in cfg0 and cfg0.get('userStopped'):
-                    cfg0['userStopped'] = False
-                    try:
-                        write_config(cfg0)
-                    except Exception as e:
-                        print(f'[start_proxy] WARN 意图落盘失败: {e}', file=sys.stderr)
-                return {'ok': True, 'entryMode': 'off',
-                        'message': '内核已在运行（入口模式 off：不改系统设置，仅提供本地端口 7892/7893/7891）'}
-            if not entry_active():
-                try:
-                    result = apply_entry_mode(cfg0)
-                    if not result.get('allOk', True):
-                        raise RuntimeError('入口下发未全部达标：' + '、'.join(result.get('mismatched') or ['见明细']))
-                except Exception as e:
-                    return {'ok': False, 'message': f'内核在运行但下放入口失败: {e}'}
-            if 'error' not in cfg0:
-                cfg0['systemProxy'] = True
-                cfg0['userStopped'] = False
-                try:
-                    write_config(cfg0)
-                except Exception as e:
-                    print(f'[start_proxy] WARN 意图落盘失败: {e}', file=sys.stderr)
-            return {'ok': True, 'entryMode': mode, 'message': '内核已在运行，流量入口已就绪'}
-        take_over = mode != 'off'
-        if take_over:
-            # P1-2 显式接管入口：先记账（快照逐服务原值）再动手。
-            try:
-                ledger_begin('mcp:start_proxy')
-            except Exception as e:
-                print(f'[ledger] WARN begin 失败（本次接管不留账）: {e}', file=sys.stderr)
-        try:
-            regenerate_config()
-            pid = start_mihomo()
-        except Exception as e:
-            if take_over:
-                try:
-                    ledger_settle(f'mcp:start_proxy 失败：{e}')
-                except Exception as le:
-                    print(f'[ledger] WARN 启动失败后结账失败: {le}', file=sys.stderr)
-            raise
-        if not take_over:
-            # off 模式：内核起来即成功——不写系统代理/PAC，也不留账本
-            cfg2 = read_config()
-            if 'error' not in cfg2:
-                cfg2['systemProxy'] = False
-                cfg2['userStopped'] = False
-                try:
-                    write_config(cfg2)
-                except Exception as e:
-                    print(f'[start_proxy] WARN 意图落盘失败: {e}', file=sys.stderr)
-            return {'ok': True, 'pid': pid, 'entryMode': 'off',
-                    'message': '内核已启动（入口模式 off：不改系统设置，仅提供本地端口 7892/7893/7891）'}
-        # pac / system：下放流量入口并逐服务对账；不达标则回滚
-        restore_note = ''
-        try:
-            result = apply_entry_mode(cfg0)
-            if not result.get('allOk', True):
-                mismatch = result.get('mismatched') or []
-                raise RuntimeError(
-                    f"流量入口未全部达标：{'、'.join(mismatch) if mismatch else '原因见对账明细'}")
-        except Exception as e:
-            stop_mihomo()
-            try:
-                errs, had_ledger, had_procs = ledger_rollback(f'mcp:start_proxy 对账不达标，自动回滚：{e}')
-                parts = ['内核已停止']
-                parts.append('系统代理已按账本还原为接管前原值' if had_ledger
-                             else '账本无未结账目，系统代理未能还原原值（请手动检查网络设置）')
-                if errs:
-                    parts.append('还原存在失败项：' + '；'.join(errs))
-                if had_procs:
-                    parts.append('接管时关闭的第三方代理进程不会自动复活')
-                return {'ok': False, 'message': f'{e}。已自动回滚：' + '；'.join(parts), 'rolledBack': True}
-            except Exception as le:
-                restore_note = f'；且自动回滚异常：{le}'
-            return {'ok': False, 'message': f'代理启动失败：{e}{restore_note}', 'rolledBack': False}
-        cfg2 = read_config()
-        if 'error' not in cfg2:
-            cfg2['systemProxy'] = True
-            cfg2['userStopped'] = False
-            try:
-                write_config(cfg2)
-            except Exception as e:
-                print(f'[start_proxy] WARN 意图落盘失败（不影响本次接管）: {e}', file=sys.stderr)
-        return {'ok': True, 'pid': pid, 'entryMode': mode,
-                'message': f'代理已启动，流量入口（{mode}）已下发并通过对账'}
+        r = _cli('start')
+        if not r.get('ok'):
+            return {'ok': False, 'message': r.get('error', '开启失败')}
+        return {'ok': True, 'message': '已开启分流：指定软件/网站走服务器，其余直连', 'status': r.get('status')}
     elif name == 'stop_proxy':
-        stop_mihomo()
-        # 与 Rust 侧 stop_proxy 保持一致：停内核后必须关入口（PAC + 全局代理），
-        # 否则入口仍指向已关闭的 7891 / 已停的 PAC 服务，导致用户断网。
-        try:
-            entry_errs = disable_entry()
-        except Exception as e:
-            return {'ok': False, 'message': f'内核已停止，但关闭流量入口失败: {e}'}
-        # P2-1（v0.4.1 已修）：落盘 userStopped=true——App 看门狗读到此标记
-        # 绝不 30 秒内复活内核（旧行为 PID 34747→40591 实锤"我停了它又活了"）。
-        cfg = read_config()
-        if 'error' not in cfg:
-            cfg['userStopped'] = True
-            try:
-                write_config(cfg)
-            except Exception as e:
-                print(f'[stop_proxy] WARN userStopped 落盘失败: {e}', file=sys.stderr)
-        # P1-2：正常停止 = 接管结束，结账（只结账不回滚，与 Rust 同语义）。
-        try:
-            ledger_settle('mcp:stop_proxy')
-        except Exception as e:
-            print(f'[ledger] WARN settle 失败: {e}', file=sys.stderr)
-        msg = '代理已停止（已落盘 userStopped 仲裁标记，App 看门狗不会复活内核）'
-        if entry_errs:
-            msg += '；部分入口关闭失败：' + '；'.join(entry_errs)
-        return {'ok': True, 'message': msg}
+        r = _cli('stop')
+        if not r.get('ok'):
+            return {'ok': False, 'message': r.get('error', '关闭失败')}
+        return {'ok': True, 'message': '已关闭分流（系统代理已关闭，其余为正常网络）', 'status': r.get('status')}
     elif name == 'list_nodes':
         cfg = read_config()
         if 'error' in cfg:
@@ -2973,10 +1615,6 @@ def call_tool(name, args):
         return download_proxy(args)
     elif name == 'doctor':
         return doctor()
-    elif name == 'audit_network':
-        return audit_network(args)
-    elif name == 'remove_privileged_helper':
-        return remove_privileged_helper()
     elif name == 'probe_route':
         return probe_route(args)
     elif name == 'server_metrics':
@@ -3013,111 +1651,9 @@ def call_tool(name, args):
         write_config(cfg)
         return {'ok': True, 'message': f'已切换到服务器 {target.get("name")}（{target.get("host")}）',
                 'activeServerId': target['id']}
-    elif name == 'set_system_proxy':
-        enabled = (args or {}).get('enabled')
-        if not isinstance(enabled, bool):
-            return {'error': 'enabled 必填（true/false），如 {"enabled":true}'}
-        cfg = read_config()
-        mode = entry_mode_of(cfg)
-        try:
-            if enabled:
-                # v0.4.3：按入口模式下发；off 模式不会写任何系统设置（返回 enabled=false）
-                result = apply_entry_mode(cfg)
-            else:
-                entry_errs = disable_entry()
-                result = {'enabled': False, 'allOk': not entry_errs,
-                          'mismatched': [], 'services': [], 'errors': entry_errs}
-        except Exception as e:
-            return {'ok': False, 'error': str(e)}
-        # 持久化意图到 config.systemProxy，与 Rust 侧 set_system_proxy 命令保持一致
-        if 'error' not in cfg:
-            cfg['systemProxy'] = bool(enabled) and mode != 'off'
-            write_config(cfg)
-        out = {'ok': True, 'entryMode': mode,
-               'systemProxy': entry_active(),
-               'allOk': result.get('allOk'), 'mismatched': result.get('mismatched'),
-               'services': result.get('services')}
-        if mode == 'off' and enabled:
-            out['note'] = ('入口模式为 off（不改系统设置）：只启动内核/端口，没有下发任何系统代理或 PAC。'
-                           '如需白名单或全局入口，请把 config.entryMode 设为 pac/system。')
-        return out
     elif name == 'restore_network':
-        # P1-4 一键还原（与 Rust restore_network 同语义）：
-        # 停内核 → 按账本 before 逐服务回放并结账 → 意图落盘 systemProxy=false。
-        # 无账本不瞎写：退回"关系统代理回直连"并如实说明局限。
-        try:
-            stop_mihomo()
-        except Exception as e:
-            return {'ok': False, 'error': f'停止内核失败：{e}'}
-        session = ledger_open_session()
-        irreversible = [e.get('key') for e in (session or {}).get('entries', [])
-                        if e.get('kind') == 'process']
-        try:
-            errs, had_ledger, _ = ledger_rollback('mcp:用户一键还原')
-        except Exception as e:
-            return {'ok': False, 'error': f'还原过程异常：{e}'}
-        if had_ledger:
-            message = '代理内核已停止；系统代理已按接管前账本逐服务还原'
-            # v0.4.3：账本只记录 HTTP/HTTPS/SOCKS 三通道的原值，不含 PAC；
-            # 若本次接管用的是 pac 模式，还原后必须把 PAC 关掉，否则"还原"后入口还在。
-            try:
-                pac_errs = clear_pac_only()
-                if pac_errs:
-                    errs = list(errs) + pac_errs
-            except Exception as e:
-                errs = list(errs) + [f'关闭 PAC 失败：{e}']
-            if errs:
-                message += f'；{len(errs)} 项还原失败：' + '；'.join(errs)
-            if irreversible:
-                message += f'；{len(irreversible)} 个接管时关闭的第三方进程不会自动复活：' + '、'.join(irreversible)
-        else:
-            # 无账本 = 没有"接管前原值"可回，唯一诚实的动作是退回直连并说明局限
-            notes = []
-            try:
-                entry_errs = disable_entry()
-                if entry_errs:
-                    notes.append('部分入口未能确认关闭：' + '；'.join(entry_errs))
-            except Exception as e:
-                notes.append(f'关闭流量入口失败：{e}')
-            message = '无未结接管账本（本机未发生过接管或账本已结），代理内核已停止，流量入口已关闭回直连'
-            if notes:
-                message += '；' + '；'.join(notes)
-            message += '。若接管前的设置并非直连，请手动恢复'
-            errs = []
-        # 意图落盘：防止 App 启动联动又自动开系统代理覆盖还原结果（与 Rust 同语义）；
-        # P2-1：还原 = 明确停用，落盘仲裁标记防 App 看门狗复活内核
-        cfg = read_config()
-        if 'error' not in cfg:
-            cfg['systemProxy'] = False
-            cfg['userStopped'] = True
-            try:
-                write_config(cfg)
-            except Exception as e:
-                message += f'；注意：还原意图落盘失败（下次 App 启动可能自动开系统代理）：{e}'
-        return {'ok': True, 'restored': had_ledger, 'errors': errs,
-                'irreversible': irreversible, 'message': message}
-    elif name == 'reapply_takeover':
-        # P1-4 漂移归位（与 Rust reapply_takeover 同语义）：接管生效中系统代理被
-        # 外部改动后，恢复到【本次接管声明的秩序】并对账。前提双检：内核在跑
-        # （对死端口设代理=亲手制造断网）、有未结账本（无账=系统代理不归本程序管，拒写）。
-        # P1-A：接管生效中的达标态恒为"系统代理开着指向 7891"（TUN 不承载流量，
-        # 系统代理是唯一入口），归位一律回开；旧"按意图分方向"会把接管态归回
-        # 空转态，已废弃。
-        if not mihomo_running():
-            return {'ok': False, 'error': '代理内核未在运行，无法归位（请改用 start_proxy 重新接管）'}
-        if ledger_open_session() is None:
-            return {'ok': False, 'error': '无未结接管账本，系统代理当前不归本程序管辖，拒绝改写'}
-        cfg = read_config()
-        mode = entry_mode_of(cfg)
-        if mode == 'off':
-            return {'ok': False, 'error': '入口模式为 off（不改系统设置），不存在需要归位的系统入口'}
-        try:
-            result = apply_entry_mode(cfg)
-        except Exception as e:
-            return {'ok': False, 'error': f'归位失败：{e}'}
-        return {'ok': True, 'entryMode': mode, 'systemProxy': entry_active(),
-                'allOk': result.get('allOk'), 'mismatched': result.get('mismatched'),
-                'services': result.get('services')}
+        r = _cli('recover')
+        return {'ok': True, 'message': r.get('message', '已执行恢复正常网络'), 'status': r.get('status')}
     elif name == 'ssh_exec':
         # 参数健壮化：timeout_secs 可能是字符串/非法值，直接 int() 会抛异常
         try:

@@ -1,6 +1,6 @@
 [package]
 name = "magic-agent"
-version = "0.4.3"
+version = "0.5.0"
 description = "尊者网络管理"
 edition = "2021"
 license = "MIT"
